@@ -1147,11 +1147,15 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         g_grpBase = nullptr; g_grpLvl = 0; g_grpName = "-";
         g_grpMemo.clear();
 
-        int scan = cnt > 5000 ? 5000 : cnt;
+        // FIX (ESP): stride-sample the WHOLE object array. The old first-5000 slice
+        // could exclude our own hero entirely, so the anchor test failed every scan
+        // and group_units returned 0 forever while drone (no scan) kept working.
+        int scan = cnt > 8000 ? 8000 : cnt;
+        int stride = cnt > scan ? (cnt + scan - 1) / scan : 1;
         std::vector<IL2Class*> kk;
         std::vector<GVec3> pp;
         kk.reserve(scan); pp.reserve(scan);
-        for (int i = 0; i < scan; ++i) {
+        for (int i = 0; i < cnt; i += stride) {
             IL2Obj* o = il2_at((IL2Array*)arr, i);
             if (!o) continue;
             IL2Class* k = P_objcls(o);
@@ -1346,7 +1350,11 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     int c = 0;
     IL2Obj* a = find_all(type_of(k), &c);
     if (c <= 0) return 0;
-    if (c > 60) c = 60;
+    // FIX (ESP): each hero has MANY skinned parts (body/hair/weapon/cape...).
+    // The old cap of 60 enumerated only the first few heroes in scene order --
+    // enemies past 60 simply never existed. 400 raw parts dedup (below) to the
+    // ~10 real heroes of both teams, including the ones we want boxes on.
+    if (c > 400) c = 400;
 
     float heroH  = g_cmUnits ? 180.f : 1.8f;
     float tolSelf = g_cmUnits ? 150.f : 1.5f;
@@ -1557,10 +1565,21 @@ static void gm_frame(void) {
         }
         int ex = 0;
         int nR = 0, nG = 0;
-        // BEST first: the hero class family (cheap, one object scan per frame).
+        // FIX (ESP): chain EVERY strategy, stop at the first that finds units.
+        // The old code ran only group_units (+ renderer when group failed).
+        // extra/named/field/moving/view were defined but never called, so if
+        // the class-family test failed, ESP silently drew nothing forever.
+        // Cheap-to-expensive order; each is internally capped and early-outs.
         if (haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh);
-        // ONE cheap fallback only - running 6 strategies per frame made the whole game stutter.
-        if (nG == 0 && haveSp) nR = renderer_units(cam, sp, haveSp, out, sw, sh);
+        if (nG == 0) nR = field_units(cam, sp, haveSp, out, sw, sh);          // hp-field classes, skips self itself
+        if (nG == 0 && nR == 0) nR = named_units(cam, selfTr, out, sw, sh);   // hero-named class family
+        if (nG == 0 && nR == 0) nR = view_units(cam, sp, haveSp, out, sw, sh); // *View / animator models
+        // Renderer pass deliberately takes haveSelf=false: selfTr here is merely
+        // "nearest candidate object to the camera", which in bird-view drags the
+        // |dy|<nearY filter around a wrong point and deletes real enemies.
+        // Self is removed once, centrally, below -- after units are collected.
+        if (nG == 0 && nR == 0) nR = renderer_units(cam, sp, false, out, sw, sh);
+        if (nG == 0 && nR == 0) nR = moving_units(cam, sp, haveSp, out, sw, sh);
         ex = nG + nR;
 
         // merge the duplicates (the same unit found by several strategies)
@@ -1590,9 +1609,11 @@ static void gm_frame(void) {
         }
         if (ex > 0) g_stratT = CFAbsoluteTimeGetCurrent();
         else if (CFAbsoluteTimeGetCurrent() - g_stratT > 3.0) g_strat = 0;
-        if (ex > 0) {
+        if (true) {
             g_childUnits = ex;
-            // drop the box on ourselves (the unit list contains us too)
+            // drop the box on ourselves (the unit list contains us too).
+            // FIX (ESP): was gated on ex>0, so candidate-class units were never
+            // self-filtered and a wrong selfTr could eat the only real hero.
             float tol = g_cmUnits ? 100.f : 1.f;
             std::vector<GHero> keep;
             keep.reserve(out.size());
