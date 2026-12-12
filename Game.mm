@@ -247,7 +247,11 @@ static bool junk_name(const std::string& nm) {
            ci(nm, "joystick") || ci(nm, "arrow") || ci(nm, "ring") || ci(nm, "button") ||
            ci(nm, "panel") || ci(nm, "window") || ci(nm, "layout") || ci(nm, "localize") ||
            ci(nm, "spine") || ci(nm, "helper") || ci(nm, "timer") || ci(nm, "input") ||
-           ci(nm, "network") || ci(nm, "frame") || ci(nm, "module") || ci(nm, "system");
+           ci(nm, "network") || ci(nm, "frame") || ci(nm, "module") || ci(nm, "system") ||
+           ci(nm, "tween") || ci(nm, "sendmessage") || ci(nm, "handler") || ci(nm, "entry") ||
+           ci(nm, "alpha") || ci(nm, "walker") || ci(nm, "proxy") || ci(nm, "wrapper") ||
+           ci(nm, "factory") || ci(nm, "builder") || ci(nm, "loader") || ci(nm, "updater") ||
+           ci(nm, "unity") || ci(nm, "video") || ci(nm, "native") || ci(nm, "playerentry");
 }
 
 // how hero-like a class name is (higher = more likely the thing we want boxes on)
@@ -256,6 +260,7 @@ static int name_rank(const std::string& nm) {
     if (ci(nm, "basehero") || ci(nm, "herobase")) return 130;
     if (ci(nm, "entityhero")) return 125;
     if (ci(nm, "hero")) return 120;
+    if (ci(nm, "legend")) return 118;          // MLBB: BaseLegend = hero/actor class
     if (ci(nm, "baseactor")) return 100;
     if (ci(nm, "actor")) return 95;
     if (ci(nm, "baseunit") || ci(nm, "combatunit") || ci(nm, "gameunit")) return 90;
@@ -473,7 +478,7 @@ static void discover(void) {
     if (!arr || cnt <= 0) { g_stage = "FindObjectsOfType=0"; write_diag(); return; }
 
     std::map<IL2Class*, int> hist;
-    int scan = cnt > 8000 ? 8000 : cnt;
+    int scan = cnt > 60000 ? 60000 : cnt;
     for (int i = 0; i < scan; ++i) {
         IL2Obj* o = il2_at((IL2Array*)arr, i);
         if (!o) continue;
@@ -486,11 +491,13 @@ static void discover(void) {
     std::vector<Cand> csLoose;  // fallback: only Unity internals removed
     for (auto& e : hist) {
         std::string nm = cname(e.first);
-        if (e.second < 1 || e.second > 120) continue;
+        int r0 = name_rank(nm);
+        int maxc = (r0 >= 70) ? 400 : 120;   // hero-ish classes can have many instances
+        if (e.second < 1 || e.second > maxc) continue;
         if (engine_base(nm)) continue;
 
         int sc = 0;
-        int r = name_rank(nm);
+        int r = r0;
         if (r > 0) sc = r;
         else if (ci(nm, "character")) sc = 70;
         else if (ci(nm, "battle")) sc = 40;
