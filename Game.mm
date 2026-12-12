@@ -144,6 +144,9 @@ static std::vector<std::string> g_namedName;
 static std::vector<int> g_namedCount;
 static int g_namedPick = -1;
 static int g_namedPickRank = -1;
+// unit classes found by their FIELDS (hp) - works even when every hero has its own class
+static std::vector<IL2Class*> g_unitClasses;
+static std::map<IL2Class*, uintptr_t> g_hpOff;
 
 static std::string g_stage = "boot";
 static std::vector<std::string> g_diag;
@@ -180,6 +183,21 @@ static IL2Obj* type_of(IL2Class* k) {
     if (!k || !P_ctype || !P_tobj) return nullptr;
     IL2Type* t = P_ctype(k);
     return t ? P_tobj(t) : nullptr;
+}
+// offset of an hp-ish field, walking up the parent classes (units may inherit it)
+static uintptr_t unit_field_off(IL2Class* k) {
+    if (!k || !P_field) return 0;
+    const char* hn[] = { "hp", "Hp", "HP", "health", "curHp", "HpValue", "mHp", "hpValue" };
+    IL2Class* c = k;
+    for (int g = 0; c && g < 8; ++g) {
+        for (int i = 0; i < 8; ++i) {
+            IL2Field* f = P_field(c, hn[i]);
+            if (f) return P_foff(f);
+        }
+        if (!P_parent) break;
+        c = P_parent(c);
+    }
+    return 0;
 }
 static bool is_component(IL2Class* k) {
     if (!k) return false;
@@ -493,6 +511,28 @@ static void discover(void) {
     struct Cand { int score; int dist; int count; IL2Class* k; };
     std::vector<Cand> cs;       // clean game classes
     std::vector<Cand> csLoose;  // fallback: only Unity internals removed
+
+    // UNIT CLASSES BY FIELD: any class that has an hp field is a unit type. MLBB gives some
+    // heroes their own class, so counting objects per class name is not enough.
+    {
+        g_unitClasses.clear();
+        std::vector<std::pair<int, IL2Class*> > u;
+        for (auto& e : hist) {
+            IL2Class* k = e.first;
+            if (e.second < 1 || e.second > 40) continue;
+            std::string nm = cname(k);
+            if (engine_base(nm) || junk_name(nm)) continue;
+            if (K_comp && !is_component(k)) continue;
+            if (g_hpOff.find(k) == g_hpOff.end()) g_hpOff[k] = unit_field_off(k);
+            if (!g_hpOff[k]) continue;
+            u.push_back(std::make_pair(e.second, k));
+        }
+        std::stable_sort(u.begin(), u.end(), [](const std::pair<int, IL2Class*>& a, const std::pair<int, IL2Class*>& b) {
+            return a.first > b.first;
+        });
+        for (size_t i = 0; i < u.size() && i < 6; ++i) g_unitClasses.push_back(u[i].second);
+        dlog("unit classes: %zu", g_unitClasses.size());
+    }
     for (auto& e : hist) {
         std::string nm = cname(e.first);
         int r0 = name_rank(nm);
@@ -882,6 +922,74 @@ static int named_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int
     return added;
 }
 
+// Strategy 3: every object whose class has an hp field is a unit (heroes, mostly).
+// This works even when each hero has its own class (so no "n=10 class" exists).
+static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
+                       std::vector<GHero>& out, int sw, int sh) {
+    if (!cam || g_unitClasses.empty() || !M_getTr || !M_getPos) return 0;
+    float heroH = g_cmUnits ? 180.f : 1.8f;
+    float selfTol = g_cmUnits ? 120.f : 1.2f;
+    int added = 0;
+    std::vector<GVec3> seen;
+    for (size_t ci = 0; ci < g_unitClasses.size(); ++ci) {
+        IL2Class* k = g_unitClasses[ci];
+        uintptr_t off = g_hpOff.count(k) ? g_hpOff[k] : 0;
+        if (!off) continue;
+        int c2 = 0;
+        IL2Obj* a2 = find_all(type_of(k), &c2);
+        if (c2 <= 0) continue;
+        int lim = c2 > 30 ? 30 : c2;
+        for (int j = 0; j < lim; ++j) {
+            IL2Obj* o = il2_at((IL2Array*)a2, j);
+            if (!o) continue;
+            float hp = g_get<float>((uintptr_t)o + off);
+            if (!(hp > 0.f) || hp > 1.0e7f) continue;
+            IL2Obj* tr = il2_call(M_getTr, o, nullptr);
+            if (!tr) continue;
+            GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
+            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+            if (haveSelf) {
+                float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+                if (sqrtf(dx * dx + dy * dy + dz * dz) < selfTol) continue;   // us
+            }
+            bool dup = false;
+            for (size_t s = 0; s < seen.size(); ++s) {
+                float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
+                if (sqrtf(ex * ex + ez * ez) < selfTol) { dup = true; break; }
+            }
+            if (dup) continue;
+            seen.push_back(p);
+
+            GHero g;
+            g.feet = p;
+            g.head = GVec3{ p.x, p.y + heroH, p.z };
+            g.hp = hp;
+            g.name.clear();
+            float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
+            g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
+            g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
+            float fnx, fny, hnx, hny;
+            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+            if (okf) g_infrontCount++;
+            if (okf && okh) {
+                g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
+                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                    g.vis = true; g_visCount++;
+                }
+            }
+            out.push_back(g);
+            added++;
+        }
+    }
+    if (added > 0) {
+        char b[48];
+        snprintf(b, sizeof(b), "F%zu u%d", g_unitClasses.size(), added);
+        g_unitDiag = b;
+    }
+    return added;
+}
+
 static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
     float L = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -1030,17 +1138,18 @@ static void gm_frame(void) {
     // list, so the old (working) magnet behaviour stays exactly the same.
     g_childUnits = 0;
     if (espOn && g_camok) {
+        GVec3 sp{ 0, 0, 0 };
+        bool haveSp = false;
+        if (selfTr) {
+            sp = bx_vec(il2_call(M_getPos, selfTr, nullptr));
+            haveSp = !(sp.x == 0 && sp.y == 0 && sp.z == 0);
+        }
         int ex = extra_units(cam, selfTr, out, sw, sh);
-        if (ex <= 0) ex = named_units(cam, selfTr, out, sw, sh);   // fallback: class-name search
+        if (ex <= 0) ex = named_units(cam, selfTr, out, sw, sh);          // class-name search
+        if (ex <= 0 && haveSp) ex = field_units(cam, sp, haveSp, out, sw, sh);  // hp-field search
         if (ex > 0) {
             g_childUnits = ex;
             // drop the box on ourselves (the unit list contains us too)
-            GVec3 sp{ 0, 0, 0 };
-            bool haveSp = false;
-            if (selfTr) {
-                sp = bx_vec(il2_call(M_getPos, selfTr, nullptr));
-                haveSp = !(sp.x == 0 && sp.y == 0 && sp.z == 0);
-            }
             float tol = g_cmUnits ? 100.f : 1.f;
             std::vector<GHero> keep;
             keep.reserve(out.size());
@@ -1116,6 +1225,24 @@ static void gm_tick_main(void) {
 
     // 2) engine is live: camera + drone + esp run every tick, regardless of ESP discovery
     gm_frame();
+
+    // 2b) no enemy units found for a while -> refresh the class list (throttled, so no lag)
+    {
+        static double lastUnitScan = 0;
+        double tn = CFAbsoluteTimeGetCurrent();
+        if (pref("TIFFANY_esp_enable", false) && g_cands_ready && g_childUnits == 0) {
+            if (lastUnitScan <= 0) lastUnitScan = tn;
+            else if (tn - lastUnitScan > 12.0) {
+                lastUnitScan = tn;
+                g_cands_ready = false;
+                g_scans = 0;
+                g_state = 1;
+                g_stage = "rescan units";
+            }
+        } else {
+            lastUnitScan = tn;
+        }
+    }
 
     // 3) build / rebuild hero candidate list when needed
     double now = CFAbsoluteTimeGetCurrent();
