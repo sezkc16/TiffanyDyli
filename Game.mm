@@ -6,9 +6,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#include <mutex>
-#include <thread>
-#include <chrono>
+#include <limits.h>
 
 typedef struct { float x, y, z; } GVec3;
 typedef struct { float x, y, z, w; } GQuat;
@@ -49,6 +47,7 @@ static IL2Domain* g_domain = nullptr;
 #define LD(f, n) f = (decltype(f))dlsym(RTLD_DEFAULT, n)
 
 static bool il2_load(void) {
+    if (P_dom) return g_domain != nullptr;
     LD(P_dom, "il2cpp_domain_get"); LD(P_asm, "il2cpp_domain_get_assemblies");
     LD(P_img, "il2cpp_assembly_get_image"); LD(P_imgname, "il2cpp_image_get_name");
     LD(P_cls, "il2cpp_class_from_name"); LD(P_clsname, "il2cpp_class_get_name");
@@ -62,30 +61,27 @@ static bool il2_load(void) {
     if (g_domain && P_attach) P_attach(g_domain);
     return g_domain != nullptr;
 }
+
 static int il2_len(IL2Array* a) { return a ? (int)g_get<int32_t>((uintptr_t)a + 0x18) : 0; }
-static IL2Obj* il2_at(IL2Array* a, int i) {
-    return a ? (IL2Obj*)g_get<uintptr_t>((uintptr_t)a + 0x20 + 8 * (uintptr_t)i) : nullptr;
-}
+static IL2Obj* il2_at(IL2Array* a, int i) { return a ? (IL2Obj*)g_get<uintptr_t>((uintptr_t)a + 0x20 + 8 * (uintptr_t)i) : nullptr; }
 static IL2Obj* il2_call(IL2Method* m, void* obj, void** p) {
     if (!m) return nullptr;
     IL2Obj* e = nullptr; IL2Obj* r = P_invoke(m, obj, p, &e);
     return e ? nullptr : r;
 }
 
-// ---------- state ----------
 static IL2Class* K_obj = nullptr; static IL2Class* K_comp = nullptr;
 static IL2Class* K_tr = nullptr;  static IL2Class* K_cam = nullptr;
 static IL2Method* M_getTr = nullptr; static IL2Method* M_getPos = nullptr; static IL2Method* M_setRot = nullptr;
 static IL2Method* M_getRot = nullptr;
 static IL2Method* M_camMain = nullptr; static IL2Method* M_camGetFov = nullptr; static IL2Method* M_camSetFov = nullptr;
-static IL2Method* M_findObj = nullptr; static IL2Method* M_findBy = nullptr;
-static IL2Class* g_hero = nullptr; static IL2Obj* g_typeObj = nullptr; static IL2Class* g_camType = nullptr;
-static size_t O_team = 0, O_hp = 0, O_maxhp = 0, O_name = 0;
-static bool g_ready = false;
-static std::string g_stage = "boot";
+static IL2Method* M_find = nullptr;
+static IL2Class* g_hero = nullptr; static IL2Obj* g_typeObj = nullptr;
+static size_t O_hp = 0, O_maxhp = 0, O_name = 0;
+static int g_state = 0; static bool g_scanDone = false;
+static std::string g_stage = "waiting";
 
 struct GHero { GVec3 feet, head; float hp, dist; std::string name; bool vis; float hx, hy, fx, fy; };
-static std::mutex g_mtx;
 static std::vector<GHero> g_heroes;
 static GVec3 g_campos; static GQuat g_camrot; static float g_camfov = 90; static bool g_camok = false;
 static int g_objcount = 0;
@@ -100,43 +96,38 @@ static float preff(const char* k, float def) {
     return [[NSUserDefaults standardUserDefaults] objectForKey:key]
            ? [[NSUserDefaults standardUserDefaults] floatForKey:key] : def;
 }
-
-static IL2Method* find_method(void) {
-    if (M_findObj) return M_findObj;
-    M_findObj = P_meth(K_obj, "FindObjectsOfType", 1);
-    if (!M_findObj) M_findObj = P_meth(K_obj, "FindObjectsByType", 1);
-    return M_findObj;
+static bool has_ci(const char* s, const char* sub) {
+    if (!s) return false;
+    size_t sl = strlen(s), bl = strlen(sub);
+    if (bl > sl) return false;
+    for (size_t i = 0; i + bl <= sl; ++i) {
+        size_t j = 0; for (; j < bl; ++j) { char a = s[i+j], b = sub[j]; if (a >= 'A' && a <= 'Z') a += 32; if (b >= 'A' && b <= 'Z') b += 32; if (a != b) break; }
+        if (j == bl) return true;
+    }
+    return false;
 }
-static IL2Obj* type_of(IL2Class* k) {
-    if (!k || !P_ctype || !P_tobj) return nullptr;
-    IL2Type* t = P_ctype(k); return t ? P_tobj(t) : nullptr;
-}
+static IL2Obj* type_of(IL2Class* k) { if (!k || !P_ctype || !P_tobj) return nullptr; IL2Type* t = P_ctype(k); return t ? P_tobj(t) : nullptr; }
 static int objs_of(IL2Class* k) {
-    if (!k) return 0;
-    IL2Method* m = find_method(); IL2Obj* t = type_of(k);
-    if (!m || !t) return 0;
+    if (!k || !M_find) return 0;
+    IL2Obj* t = type_of(k); if (!t) return 0;
     void* p[1] = { t };
-    return il2_len((IL2Array*)il2_call(m, nullptr, p));
+    return il2_len((IL2Array*)il2_call(M_find, nullptr, p));
 }
 
 static void gm_resolve(void) {
-    g_stage = "il2cpp load...";
-    if (!il2_load()) { g_stage = "il2cpp symbols MISSING"; return; }
-    IL2Image* core = nullptr;
+    g_stage = "resolving core";
     size_t n = 0; const void** a = P_asm(g_domain, &n);
+    IL2Image* core = nullptr;
     for (size_t i = 0; a && i < n; ++i) {
         IL2Image* im = P_img(a[i]); if (!im) continue;
-        const char* nm = P_imgname(im); if (!nm) continue;
-        if (strstr(nm, "UnityEngine.CoreModule")) { core = im; break; }
+        const char* nm = P_imgname(im); if (nm && strstr(nm, "UnityEngine.CoreModule")) { core = im; break; }
     }
-    if (!core) { g_stage = "no UnityEngine.CoreModule"; return; }
-
+    if (!core) { g_stage = "no CoreModule"; return; }
     K_obj  = P_cls(core, "UnityEngine", "Object");
     K_comp = P_cls(core, "UnityEngine", "Component");
     K_tr   = P_cls(core, "UnityEngine", "Transform");
     K_cam  = P_cls(core, "UnityEngine", "Camera");
-    if (!K_obj || !K_cam) { g_stage = "no Object/Camera class"; return; }
-
+    if (!K_obj || !K_cam) { g_stage = "no Object/Camera"; return; }
     M_getTr = P_meth(K_comp, "get_transform", 0);
     M_getPos = P_meth(K_tr, "get_position", 0);
     M_setRot = P_meth(K_tr, "set_rotation", 1);
@@ -144,88 +135,72 @@ static void gm_resolve(void) {
     M_camMain = P_meth(K_cam, "get_main", 0);
     M_camGetFov = P_meth(K_cam, "get_fieldOfView", 0);
     M_camSetFov = P_meth(K_cam, "set_fieldOfView", 1);
-    g_camType = K_cam;
-    find_method();
+    M_find = P_meth(K_obj, "FindObjectsOfType", 1);
+    if (!M_find) M_find = P_meth(K_obj, "FindObjectsByType", 1);
+    if (!M_find) { g_stage = "no FindObjectsOfType"; return; }
 
-    // try known names first
     const char* cand[] = { "Hero", "HeroBase", "Unit", "BattlePlayer", "Character", "Player" };
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 6 && !g_hero; ++i) {
         for (size_t j = 0; a && j < n; ++j) {
             IL2Image* im = P_img(a[j]); if (!im) continue;
             IL2Class* k = P_cls(im, "", cand[i]); if (!k) continue;
-            if (objs_of(k) > 0) { g_hero = k; g_typeObj = type_of(k); g_stage = std::string("found ") + cand[i]; break; }
+            int oc = objs_of(k);
+            if (oc > 0) { g_hero = k; g_typeObj = type_of(k); g_stage = std::string("found ") + cand[i]; break; }
         }
-        if (g_hero) break;
     }
-
-    // otherwise enumerate all classes
-    if (!g_hero && P_clscount && P_clsat) {
-        g_stage = "scanning classes...";
-        int best = 0;
-        for (size_t j = 0; a && j < n; ++j) {
+    if (!g_hero && !g_scanDone && P_clscount && P_clsat) {
+        g_scanDone = true; g_stage = "scanning";
+        int tested = 0;
+        for (size_t j = 0; a && j < n && tested < 40 && !g_hero; ++j) {
             IL2Image* im = P_img(a[j]); if (!im) continue;
             uint32_t c = P_clscount(im);
-            for (uint32_t m = 0; m < c; ++m) {
+            for (uint32_t m = 0; m < c && tested < 40; ++m) {
                 IL2Class* k = P_clsat(im, m); if (!k) continue;
                 const char* nm = P_clsname(k); if (!nm) continue;
-                if (!strcasestr(nm, "hero") && !strcasestr(nm, "player") &&
-                    !strcasestr(nm, "unit") && !strcasestr(nm, "actor")) continue;
-                int oc = objs_of(k);
-                if (oc > best) { best = oc; g_hero = k; g_typeObj = type_of(k); g_stage = std::string("scan: ") + nm; }
+                if (!has_ci(nm, "hero") && !has_ci(nm, "player") && !has_ci(nm, "unit")) continue;
+                ++tested;
+                if (objs_of(k) > 0) { g_hero = k; g_typeObj = type_of(k); g_stage = std::string("scan:") + nm; break; }
             }
-            if (best > 0) break;
         }
     }
-    if (!g_hero) { g_stage = "no hero class found"; return; }
+    if (!g_hero) { g_stage = "no hero class"; return; }
 
-    const char* tn[] = { "team", "camp", "side", "TeamID", "teamId" };
     const char* hn[] = { "hp", "health", "Hp", "HP", "HpValue" };
     const char* mn[] = { "maxHp", "maxHealth", "max_hp", "HpMax", "hpMax" };
     const char* nn[] = { "name", "playerName", "heroName", "nickName" };
-    for (int i = 0; i < 5; ++i) { IL2Field* f = P_field(g_hero, tn[i]); if (f) { O_team = P_foff(f); break; } }
-    for (int i = 0; i < 5; ++i) { IL2Field* f = P_field(g_hero, hn[i]); if (f) { O_hp = P_foff(f); break; } }
-    for (int i = 0; i < 5; ++i) { IL2Field* f = P_field(g_hero, mn[i]); if (f) { O_maxhp = P_foff(f); break; } }
-    for (int i = 0; i < 4; ++i) { IL2Field* f = P_field(g_hero, nn[i]); if (f) { O_name = P_foff(f); break; } }
-
-    g_ready = true;
+    for (int i = 0; i < 5 && !O_hp; ++i) { IL2Field* f = P_field(g_hero, hn[i]); if (f) O_hp = P_foff(f); }
+    for (int i = 0; i < 5 && !O_maxhp; ++i) { IL2Field* f = P_field(g_hero, mn[i]); if (f) O_maxhp = P_foff(f); }
+    for (int i = 0; i < 4 && !O_name; ++i) { IL2Field* f = P_field(g_hero, nn[i]); if (f) O_name = P_foff(f); }
+    g_state = 2;
     g_stage = std::string("READY ") + P_clsname(g_hero);
 }
 
 static GVec3 bx_vec(IL2Obj* o) { GVec3 v{}; if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v)); return v; }
 static GQuat bx_quat(IL2Obj* o) { GQuat q{0, 0, 0, 1}; if (o) g_rd((uintptr_t)o + 0x10, &q, sizeof(q)); return q; }
 static float bx_f(IL2Obj* o, float d) { float v = d; if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v)); return v; }
-
 static std::string rd_name(uintptr_t str) {
     if (!str) return "";
     int len = g_get<int32_t>(str + 0x10);
     if (len <= 0 || len > 64) return "";
     std::string s((size_t)len, '?');
-    for (int i = 0; i < len; ++i) {
-        uint16_t c = g_get<uint16_t>(str + 0x14 + (uintptr_t)i * 2);
-        if (c >= 32 && c < 127) s[i] = (char)c;
-    }
+    for (int i = 0; i < len; ++i) { uint16_t c = g_get<uint16_t>(str + 0x14 + (uintptr_t)i * 2); if (c >= 32 && c < 127) s[i] = (char)c; }
     return s;
 }
-
 static bool w2s(const GVec3& p, int w, int h, float& ox, float& oy) {
     if (!g_camok) return false;
     GQuat q = g_camrot; GQuat inv{ -q.x, -q.y, -q.z, q.w };
     GVec3 d{ p.x - g_campos.x, p.y - g_campos.y, p.z - g_campos.z };
-    float tx = 2 * (inv.y * d.z - inv.z * d.y);
-    float ty = 2 * (inv.z * d.x - inv.x * d.z);
-    float tz = 2 * (inv.x * d.y - inv.y * d.x);
+    float tx = 2 * (inv.y * d.z - inv.z * d.y), ty = 2 * (inv.z * d.x - inv.x * d.z), tz = 2 * (inv.x * d.y - inv.y * d.x);
     float rx = d.x + inv.w * tx + (inv.y * tz - inv.z * ty);
     float ry = d.y + inv.w * ty + (inv.z * tx - inv.x * tz);
     float rz = d.z + inv.w * tz + (inv.x * ty - inv.y * tx);
     if (rz < 1.f) return false;
-    float th = tanf(g_camfov * 3.14159265f / 180.f * 0.5f);
-    float asp = (float)w / (float)h;
+    float th = tanf(g_camfov * 3.14159265f / 180.f * 0.5f), asp = (float)w / (float)h;
     ox = (rx / (rz * th * asp) * 0.5f + 0.5f) * w;
     oy = (0.5f - ry / (rz * th) * 0.5f) * h;
     return true;
 }
-
-static bool look_quat(const GVec3& from, const GVec3& to, GQuat& out) {
+static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
     float L = sqrtf(dx * dx + dy * dy + dz * dz); if (L < 1e-4f) return false;
     float fx = dx / L, fy = dy / L, fz = dz / L;
@@ -235,15 +210,14 @@ static bool look_quat(const GVec3& from, const GVec3& to, GQuat& out) {
     float ux = fy * rz - fz * ry, uy = fz * rx - fx * rz, uz = fx * ry - fy * rx;
     float m00 = rx, m01 = ux, m02 = fx, m10 = ry, m11 = uy, m12 = fy, m20 = rz, m21 = uz, m22 = fz;
     float tr = m00 + m11 + m22;
-    if (tr > 0) { float s = sqrtf(tr + 1.f) * 2.f; out.w = .25f * s; out.x = (m21 - m12) / s; out.y = (m02 - m20) / s; out.z = (m10 - m01) / s; }
-    else if (m00 > m11 && m00 > m22) { float s = sqrtf(1.f + m00 - m11 - m22) * 2.f; out.w = (m21 - m12) / s; out.x = .25f * s; out.y = (m01 + m10) / s; out.z = (m02 + m20) / s; }
-    else if (m11 > m22) { float s = sqrtf(1.f + m11 - m00 - m22) * 2.f; out.w = (m02 - m20) / s; out.x = (m01 + m10) / s; out.y = .25f * s; out.z = (m12 + m21) / s; }
-    else { float s = sqrtf(1.f + m22 - m00 - m11) * 2.f; out.w = (m10 - m01) / s; out.x = (m02 + m20) / s; out.y = (m12 + m21) / s; out.z = .25f * s; }
+    if (tr > 0) { float s = sqrtf(tr + 1.f) * 2.f; o.w = .25f*s; o.x = (m21-m12)/s; o.y = (m02-m20)/s; o.z = (m10-m01)/s; }
+    else if (m00 > m11 && m00 > m22) { float s = sqrtf(1.f+m00-m11-m22)*2.f; o.w = (m21-m12)/s; o.x = .25f*s; o.y = (m01+m10)/s; o.z = (m02+m20)/s; }
+    else if (m11 > m22) { float s = sqrtf(1.f+m11-m00-m22)*2.f; o.w = (m02-m20)/s; o.x = (m01+m10)/s; o.y = .25f*s; o.z = (m12+m21)/s; }
+    else { float s = sqrtf(1.f+m22-m00-m11)*2.f; o.w = (m10-m01)/s; o.x = (m02+m20)/s; o.y = (m12+m21)/s; o.z = .25f*s; }
     return true;
 }
 
-static void gm_tick(void) {
-    if (!g_ready) return;
+static void gm_frame(void) {
     bool espOn = pref("TIFFANY_esp_enable", false);
     bool aimOn = pref("TIFFANY_aim_enable", false);
     bool droneOn = pref("TIFFANY_drone_enable", false);
@@ -255,10 +229,6 @@ static void gm_tick(void) {
     if (sw <= 0 || sh <= 0) { sw = 1170; sh = 2532; }
 
     IL2Obj* cam = il2_call(M_camMain, nullptr, nullptr);
-    if (!cam && g_camType) {
-        IL2Method* m = find_method(); IL2Obj* t = type_of(g_camType);
-        if (m && t) { void* p[1] = { t }; IL2Array* arr = (IL2Array*)il2_call(m, nullptr, p); if (il2_len(arr) > 0) cam = il2_at(arr, 0); }
-    }
     IL2Obj* ctr = cam ? il2_call(M_getTr, cam, nullptr) : nullptr;
     if (ctr) {
         g_campos = bx_vec(il2_call(M_getPos, ctr, nullptr));
@@ -267,13 +237,12 @@ static void gm_tick(void) {
         if (droneOn) { float f = baseF * zoom; if (f < 40) f = 40; if (f > 130) f = 130; void* a[1] = { &f }; il2_call(M_camSetFov, cam, a); g_camfov = f; }
         else g_camfov = baseF;
         g_camok = true;
-    } else { g_camok = false; }
+    } else g_camok = false;
 
     std::vector<GHero> out;
-    IL2Method* fm = find_method(); IL2Obj* t = g_typeObj;
-    IL2Obj* arr = (fm && t) ? il2_call(fm, nullptr, (void*[]){ t }) : nullptr;
-    int n = arr ? il2_len((IL2Array*)arr) : 0;
-    g_objcount = n;
+    IL2Obj* t = g_typeObj; void* p[1] = { t };
+    IL2Obj* arr = t ? il2_call(M_find, nullptr, p) : nullptr;
+    int n = arr ? il2_len((IL2Array*)arr) : 0; g_objcount = n;
     if (n > 128) n = 128;
     for (int i = 0; i < n; ++i) {
         IL2Obj* h = il2_at((IL2Array*)arr, i); if (!h) continue;
@@ -282,55 +251,52 @@ static void gm_tick(void) {
         if (f.x == 0 && f.y == 0 && f.z == 0) continue;
         GHero g; g.feet = f; g.head = GVec3{ f.x, f.y + 1.9f, f.z };
         g.hp = O_hp ? g_get<float>((uintptr_t)h + O_hp) : 100.f;
-        float mx = O_maxhp ? g_get<float>((uintptr_t)h + O_maxhp) : 100.f; if (mx <= 0) mx = 100.f;
-        if (g.hp <= 0) g.hp = mx;
         if (O_name) g.name = rd_name(g_get<uintptr_t>((uintptr_t)h + O_name));
         float dx = f.x - g_campos.x, dy = f.y - g_campos.y, dz = f.z - g_campos.z;
-        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / 100.f;
+        g.dist = sqrtf(dx*dx + dy*dy + dz*dz) / 100.f;
         g.vis = false; g.hx = g.hy = g.fx = g.fy = 0;
         if (espOn && g_camok) { float hx, hy, fx2, fy2; if (w2s(g.head, sw, sh, hx, hy) && w2s(g.feet, sw, sh, fx2, fy2) && fy2 > hy) { g.hx = hx; g.hy = hy; g.fx = fx2; g.fy = fy2; g.vis = true; } }
         out.push_back(g);
     }
-
     if (aimOn && g_camok && ctr && !out.empty()) {
         GHero* best = nullptr; float bd = aimFov;
-        for (auto& g : out) { if (!g.vis) continue; float cx = g.hx - sw * .5f, cy = g.hy - sh * .5f; float dd = sqrtf(cx * cx + cy * cy); if (dd < bd) { bd = dd; best = &g; } }
+        for (auto& g : out) { if (!g.vis) continue; float cx = g.hx - sw*.5f, cy = g.hy - sh*.5f; float dd = sqrtf(cx*cx+cy*cy); if (dd < bd) { bd = dd; best = &g; } }
         if (best) { GQuat q; if (look_quat(g_campos, best->head, q)) { void* a[1] = { &q }; il2_call(M_setRot, ctr, a); } }
     }
-
-    { std::lock_guard<std::mutex> lk(g_mtx); g_heroes = std::move(out); }
+    g_heroes = std::move(out);
 }
 
-static void gm_thread(void) {
-    while (true) {
-        if (!g_ready) gm_resolve();
-        else gm_tick();
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+static double g_lastTry = 0;
+static void gm_tick_main(void) {
+    if (![NSThread isMainThread]) return;
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (g_state < 2) {
+        if (now - g_lastTry < 1.0) return;
+        g_lastTry = now;
+        if (g_state == 0) { if (il2_load()) g_state = 1; else { g_stage = "il2cpp symbols MISSING"; return; } }
+        if (g_state == 1) gm_resolve();
+        return;
     }
+    gm_frame();
 }
 
 @interface GView : UIView @end
 @implementation GView
 - (void)drawRect:(CGRect)rect {
-    CGContextRef c = UIGraphicsGetCurrentContext();
-    if (!c) return;
-    std::string stage; int oc = 0; bool camok = false; float fov = 0;
-    { std::lock_guard<std::mutex> lk(g_mtx); stage = g_stage; oc = g_objcount; camok = g_camok; fov = g_camfov; }
-    NSString* dbg = [NSString stringWithFormat:@"%s | objs:%d cam:%d fov:%.0f", stage.c_str(), oc, camok ? 1 : 0, fov];
+    CGContextRef c = UIGraphicsGetCurrentContext(); if (!c) return;
+    NSString* dbg = [NSString stringWithFormat:@"%s | objs:%d cam:%d fov:%.0f", g_stage.c_str(), g_objcount, g_camok ? 1 : 0, g_camfov];
     [dbg drawAtPoint:CGPointMake(8, 8) withAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:10], NSForegroundColorAttributeName: [UIColor greenColor] }];
-
     if (!pref("TIFFANY_esp_enable", false)) return;
-    bool box = pref("TIFFANY_esp_box", true), nm = pref("TIFFANY_esp_name", true);
-    bool hp = pref("TIFFANY_esp_health", true), ds = pref("TIFFANY_esp_distance", true), ln = pref("TIFFANY_esp_lines", true);
+    bool box = pref("TIFFANY_esp_box", true), nm = pref("TIFFANY_esp_name", true), hp = pref("TIFFANY_esp_health", true), ds = pref("TIFFANY_esp_distance", true), ln = pref("TIFFANY_esp_lines", true);
     CGFloat scale = [UIScreen mainScreen].nativeScale;
-    std::vector<GHero> copy; { std::lock_guard<std::mutex> lk(g_mtx); copy = g_heroes; }
-    for (auto& g : copy) {
+    for (auto& g : g_heroes) {
         if (!g.vis) continue;
         CGFloat x = g.hx / scale, y = g.hy / scale, fe = g.fy / scale, h = fe - y; if (h < 4) continue;
         CGFloat w = h * .42f, lx = x - w * .5f;
         if (box) { CGContextSetLineWidth(c, 1.5); CGContextSetRGBStrokeColor(c, 1, 1, 1, .9); CGContextStrokeRect(c, CGRectMake(lx, y, w, h)); }
         if (hp) { CGFloat hh = h * MIN(1.f, MAX(0.f, g.hp / 100.f)); CGContextSetRGBFillColor(c, 0, 0, 0, .55); CGContextFillRect(c, CGRectMake(lx - 8, y, 3, h)); CGContextSetRGBFillColor(c, 0, 1, 0, .95); CGContextFillRect(c, CGRectMake(lx - 8, y + (h - hh), 3, hh)); }
-        if (ln) { CGContextSetRGBStrokeColor(c, 1, 1, 1, .25); CGContextSetLineWidth(c, 1); CGContextMoveToPoint(c, rect.size.width * .5f, rect.size.height); CGContextAddLineToPoint(c, x, fe); CGContextStrokePath(c); }
+        if (ln) { CGContextSetRGBStrokeColor(c, 1, 1, 1, .25); CGContextSetLineWidth(c, 1); CGContextMoveToPoint(c, rect.size.width*.5f, rect.size.height); CGContextAddLineToPoint(c, x, fe); CGContextStrokePath(c); }
         if (nm && !g.name.empty()) { NSString* s = [NSString stringWithUTF8String:g.name.c_str()]; if (s) [s drawAtPoint:CGPointMake(lx, y - 15) withAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:11], NSForegroundColorAttributeName: [UIColor whiteColor] }]; }
         if (ds) { NSString* s = [NSString stringWithFormat:@"%dM", (int)g.dist]; [s drawAtPoint:CGPointMake(lx, y - 28) withAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:10], NSForegroundColorAttributeName: [UIColor yellowColor] }]; }
     }
@@ -371,10 +337,8 @@ static void gm_thread(void) {
     [w addSubview:self.view];
     self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    static bool started = false;
-    if (!started) { started = true; std::thread(gm_thread).detach(); }
 }
-- (void)tick:(CADisplayLink*)l { [self.view setNeedsDisplay]; }
+- (void)tick:(CADisplayLink*)l { gm_tick_main(); [self.view setNeedsDisplay]; }
 @end
 
 __attribute__((constructor))
