@@ -1156,6 +1156,7 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (!o) continue;
             IL2Class* k = P_objcls(o);
             if (!k) continue;
+            if (K_comp && !is_component(k)) continue;   // ONLY components have a Transform
             IL2Obj* tr = il2_call(M_getTr, o, nullptr);
             if (!tr) continue;
             GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
@@ -1217,6 +1218,7 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         auto it = g_grpMemo.find(k);
         if (it == g_grpMemo.end()) {
             mem = (cls_up(k, g_grpLvl) == g_grpBase) ? 1 : 0;
+            if (mem && K_comp && !is_component(k)) mem = 0;   // no Transform => would crash
             g_grpMemo[k] = (unsigned char)mem;
         } else mem = it->second;
         if (!mem) continue;
@@ -1224,6 +1226,7 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         if (!tr) continue;
         GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
         if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        if (fabsf(p.x) > 1.0e6f || fabsf(p.y) > 1.0e6f || fabsf(p.z) > 1.0e6f) continue;
         bool dup = false;
         for (size_t s = 0; s < seen.size(); ++s) {
             float ex2 = seen[s].x - p.x, ez2 = seen[s].z - p.z;
@@ -1278,6 +1281,7 @@ static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     int added = 0;
     std::vector<GVec3> seen;
     for (size_t ci = 0; ci < g_rendCls.size(); ++ci) {
+        if (K_comp && !is_component(g_rendCls[ci])) continue;   // no Transform => would crash
         int c = 0;
         IL2Obj* a = find_all(type_of(g_rendCls[ci]), &c);
         if (c <= 0) continue;
