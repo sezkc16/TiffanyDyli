@@ -101,6 +101,7 @@ static IL2Obj* il2_call(IL2Method* m, void* obj, void** p) {
 static IL2Image* g_core = nullptr;
 static IL2Class *K_obj = nullptr, *K_comp = nullptr, *K_tr = nullptr, *K_cam = nullptr;
 static IL2Method *M_getTr = nullptr, *M_getPos = nullptr, *M_setRot = nullptr, *M_getRot = nullptr;
+static IL2Method *M_trKids = nullptr, *M_trChild = nullptr, *M_trParent = nullptr;
 static IL2Method *M_camMain = nullptr, *M_camAll = nullptr, *M_camGetFov = nullptr, *M_camSetFov = nullptr;
 static IL2Method *M_camW2VP = nullptr;
 static IL2Method *M_find = nullptr, *M_findBy = nullptr;
@@ -119,11 +120,6 @@ static int g_rounds = 0;
 static bool g_locked = false;
 static bool g_confident = false;
 static bool g_manual = false;
-static GVec3 g_anchorPos;
-static bool g_anchorTried = false;
-static bool g_cmUnits = true;       // used by the movement probe
-static bool g_useActiveOnly = false;
-static std::map<IL2Class*, GVec3> g_clsPrevAvg;
 static bool g_inited = false;
 static bool g_cands_ready = false;
 static double g_lastDiscover = 0;
@@ -192,32 +188,13 @@ static bool is_component(IL2Class* k) {
     while (c && guard++ < 64) {
         if (c == K_comp) return true;
         if (!P_parent) break;
-        c = P_parent(c);    }
-    return false;
-}
-// look a field up through the class hierarchy (hp/name usually sit in a base class)
-static IL2Field* field_up(IL2Class* k, const char* nm) {
-    if (!k || !nm || !P_field) return nullptr;
-    IL2Class* c = k;
-    int g = 0;
-    while (c && g++ < 10) {
-        IL2Field* f = P_field(c, nm);
-        if (f) return f;
-        if (!P_parent) break;
         c = P_parent(c);
     }
-    return nullptr;
+    return false;
 }
 static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
     *count = 0;
     if (!typeObj) return nullptr;
-    // FindObjectsOfTypeAll first: in a real match most units are not in the "active" set
-    if (M_resFind) {
-        void* p[1] = { typeObj };
-        IL2Obj* a = il2_call(M_resFind, nullptr, p);
-        *count = il2_len((IL2Array*)a);
-        if (*count > 0) { g_enumMode = 3; return a; }
-    }
     if (M_find) {
         void* p[1] = { typeObj };
         IL2Obj* a = il2_call(M_find, nullptr, p);
@@ -275,15 +252,7 @@ static bool junk_name(const std::string& nm) {
            ci(nm, "tween") || ci(nm, "sendmessage") || ci(nm, "handler") || ci(nm, "entry") ||
            ci(nm, "alpha") || ci(nm, "walker") || ci(nm, "proxy") || ci(nm, "wrapper") ||
            ci(nm, "factory") || ci(nm, "builder") || ci(nm, "loader") || ci(nm, "updater") ||
-           ci(nm, "unity") || ci(nm, "video") || ci(nm, "native") || ci(nm, "playerentry") ||
-           ci(nm, "sdk") || ci(nm, "google") || ci(nm, "faceb") || ci(nm, "tiktok") ||
-           ci(nm, "social") || ci(nm, "widget") || ci(nm, "advert") || ci(nm, "analytics") ||
-           ci(nm, "render") || ci(nm, "reflect") || ci(nm, "bloom") || ci(nm, "guid") ||
-           ci(nm, "crc") || ci(nm, "bone") || ci(nm, "creator") || ci(nm, "path") ||
-           ci(nm, "agora") || ci(nm, "login") || ci(nm, "account") || ci(nm, "menu") ||
-           ci(nm, "main") || ci(nm, "manifest") || ci(nm, "permission") ||
-           ci(nm, "notification") || ci(nm, "purchase") || ci(nm, "billing") ||
-           ci(nm, "shop") || ci(nm, "iap") || ci(nm, "container") || ci(nm, "show");
+           ci(nm, "unity") || ci(nm, "video") || ci(nm, "native") || ci(nm, "playerentry");
 }
 
 // how hero-like a class name is (higher = more likely the thing we want boxes on)
@@ -458,6 +427,9 @@ static void il2_init(void) {
     M_getPos    = K_tr ? P_meth(K_tr, "get_position", 0) : nullptr;
     M_setRot    = K_tr ? P_meth(K_tr, "set_rotation", 1) : nullptr;
     M_getRot    = K_tr ? P_meth(K_tr, "get_rotation", 0) : nullptr;
+    M_trKids    = K_tr ? P_meth(K_tr, "get_childCount", 0) : nullptr;
+    M_trChild   = K_tr ? P_meth(K_tr, "GetChild", 1) : nullptr;
+    M_trParent  = K_tr ? P_meth(K_tr, "get_parent", 0) : nullptr;
     M_camMain   = P_meth(K_cam, "get_main", 0);
     M_camAll    = P_meth(K_cam, "get_allCameras", 0);
     M_camGetFov = P_meth(K_cam, "get_fieldOfView", 0);
@@ -495,20 +467,10 @@ static void il2_init(void) {
 }
 
 // build hero-candidate list from the current scene (only meaningful once the battle scene is loaded)
-static GVec3 bx_vec(IL2Obj* o);   // defined below
 static void discover(void) {
     if (!g_inited) return;
     int cnt = 0;
-    IL2Obj* arr = nullptr;
-    // FindObjectsOfType only returns *active* objects. In a real match the units are not in that
-    // set (326 objects), so use FindObjectsOfTypeAll which also returns inactive/persistent ones.
-    if (M_resFind && !g_useActiveOnly) {
-        void* p[1] = { g_objType };
-        arr = il2_call(M_resFind, nullptr, p);
-        cnt = il2_len((IL2Array*)arr);
-        if (cnt > 0) g_enumMode = 3;
-    }
-    if (cnt <= 0) { arr = find_all(g_objType, &cnt); }
+    IL2Obj* arr = find_all(g_objType, &cnt);
     g_totalObjs = cnt;
     dlog("objects: %d enum:%d", cnt, g_enumMode);
     g_scans++;
@@ -529,92 +491,39 @@ static void discover(void) {
     }
 
     struct Cand { int score; int dist; int count; IL2Class* k; };
-    std::vector<Cand> cs;
+    std::vector<Cand> cs;       // clean game classes
+    std::vector<Cand> csLoose;  // fallback: only Unity internals removed
     for (auto& e : hist) {
         std::string nm = cname(e.first);
-        if (e.second < 1 || e.second > 600) continue;
+        int r0 = name_rank(nm);
+        int maxc = (r0 >= 70) ? 400 : 120;   // hero-ish classes can have many instances
+        if (e.second < 1 || e.second > maxc) continue;
         if (engine_base(nm)) continue;
-        IL2Class* k = e.first;
-        if (K_comp && !is_component(k)) continue;   // needs a Transform to be drawable
 
         int sc = 0;
-        int r = name_rank(nm);
-        if (r > 0) sc = r * 10;
-        else if (ci(nm, "character")) sc = 700;
-        else if (ci(nm, "battle")) sc = 400;
-        if (junk_name(nm)) sc -= 2000;              // kept in list, just ranked low
+        int r = r0;
+        if (r > 0) sc = r;
+        else if (ci(nm, "character")) sc = 70;
+        else if (ci(nm, "battle")) sc = 40;
 
-        // a real hero list has several objects; a 1-object class is usually you/camera
-        if (r >= 70) {
-            if (e.second >= 2 && e.second <= 60) sc += 150;
-            else if (e.second == 1) sc -= 150;
-            else if (e.second <= 200) sc += 40;
-            else sc -= 100;
-        }
-
+        IL2Class* k = e.first;
         int fsc = 0;
         if (P_field) {
-            if (field_up(k, "hp") || field_up(k, "Hp") || field_up(k, "HP") ||
-                field_up(k, "health") || field_up(k, "HpValue") || field_up(k, "curHp")) fsc += 60;
-            if (field_up(k, "name") || field_up(k, "playerName") ||
-                field_up(k, "heroName") || field_up(k, "nickName") || field_up(k, "mName")) fsc += 60;
-            if (field_up(k, "team") || field_up(k, "camp") || field_up(k, "side") ||
-                field_up(k, "teamId") || field_up(k, "mCamp")) fsc += 40;
+            if (P_field(k, "hp") || P_field(k, "Hp") || P_field(k, "HP") ||
+                P_field(k, "health") || P_field(k, "HpValue") || P_field(k, "curHp")) fsc += 40;
+            if (P_field(k, "name") || P_field(k, "playerName") ||
+                P_field(k, "heroName") || P_field(k, "nickName")) fsc += 40;
+            if (P_field(k, "team") || P_field(k, "camp") || P_field(k, "side") ||
+                P_field(k, "teamId")) fsc += 20;
         }
 
         int dist = e.second > 10 ? e.second - 10 : 10 - e.second;
-        cs.push_back(Cand{ sc + fsc, dist, e.second, k });
+        Cand cd{ sc + fsc, dist, e.second, k };
+        bool comp = !K_comp || is_component(k);   // must have a Transform to be drawable
+        if (junk_name(nm) || !comp) csLoose.push_back(cd);
+        else cs.push_back(cd);
     }
-    std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
-        if (a.score != b.score) return a.score > b.score;
-        if (a.dist != b.dist) return a.dist < b.dist;
-        return a.count > b.count;
-    });
-
-    // MOVEMENT PROBE: heroes walk, static SDK props / towers do not. +400 for classes that moved.
-    // Done as ONE pass over the array we already have (no extra scene walks = no lag).
-    {
-        int probe = (int)cs.size(); if (probe > 18) probe = 18;
-        std::map<IL2Class*, GVec3> psum;
-        std::map<IL2Class*, int> pcnt;
-        for (int i = 0; i < probe; ++i) {
-            psum[cs[i].k] = GVec3{ 0, 0, 0 };
-            pcnt[cs[i].k] = 0;
-        }
-        for (int i = 0; i < scan; ++i) {
-            IL2Obj* o = il2_at((IL2Array*)arr, i);
-            if (!o) continue;
-            IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
-            if (!k) continue;
-            auto it = pcnt.find(k);
-            if (it == pcnt.end()) continue;
-            if (it->second >= 8) continue;      // sample max 8 objects per class
-            IL2Obj* tr = M_getTr ? il2_call(M_getTr, o, nullptr) : nullptr;
-            if (!tr) continue;
-            GVec3 p = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
-            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-            GVec3& s = psum[k];
-            s.x += p.x; s.y += p.y; s.z += p.z;
-            it->second++;
-        }
-        for (int i = 0; i < probe; ++i) {
-            IL2Class* k = cs[i].k;
-            int got = pcnt[k];
-            if (got <= 0) continue;
-            GVec3 s = psum[k];
-            GVec3 avg = { s.x / got, s.y / got, s.z / got };
-            auto it = g_clsPrevAvg.find(k);
-            if (it != g_clsPrevAvg.end()) {
-                float dx = avg.x - it->second.x, dy = avg.y - it->second.y, dz = avg.z - it->second.z;
-                float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                float need = g_cmUnits ? 25.f : 0.25f;
-                if (d > need) cs[i].score += 400;
-                dlog("mv %s n=%d d=%.1f", cname(k).c_str(), got, d);
-            }
-            g_clsPrevAvg[k] = avg;
-        }
-    }
-
+    if (cs.size() < 2) cs.insert(cs.end(), csLoose.begin(), csLoose.end());
     std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.dist != b.dist) return a.dist < b.dist;
@@ -677,6 +586,11 @@ static float bx_f(IL2Obj* o, float d) {
     if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
     return v;
 }
+static int bx_i32(IL2Obj* o, int d) {
+    int v = d;
+    if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
+    return v;
+}
 static std::string rd_name(uintptr_t str) {
     if (!str) return "";
     int len = g_get<int32_t>(str + 0x10);
@@ -695,8 +609,9 @@ static GVec3 g_campos;
 static GQuat g_camrot;
 static float g_camfov = 90;
 static bool g_camok = false;
-// (g_cmUnits declared earlier)
+static bool g_cmUnits = true;
 static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
+static int g_childUnits = 0;      // units found through the transform hierarchy (enemies included)
 static int g_scrW = 0, g_scrH = 0;
 static CGFloat g_scale = 2;
 
@@ -737,6 +652,79 @@ static bool project_pt(IL2Obj* cam, const GVec3& p, float& nx, float& ny, int sw
     return false;
 }
 
+// Enemy/ally units via the transform hierarchy of our own hero. Only cheap Transform calls
+// (get_parent / get_childCount / GetChild) - no scene scan, so nothing can lag or crash.
+static int extra_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int sw, int sh) {
+    if (!cam || !selfTr || !M_trKids || !M_trChild || !M_trParent || !M_getPos) return 0;
+    float heroH = g_cmUnits ? 180.f : 1.8f;
+    float nearY = g_cmUnits ? 900.f : 9.f;
+    float spreadMin = g_cmUnits ? 250.f : 2.5f;
+    float selfTol = g_cmUnits ? 80.f : 0.8f;
+    GVec3 selfPos = bx_vec(il2_call(M_getPos, selfTr, nullptr));
+    IL2Obj* cur = selfTr;
+
+    for (int up = 0; up < 6; ++up) {
+        IL2Obj* par = il2_call(M_trParent, cur, nullptr);
+        if (!par) break;
+        cur = par;
+        int cc = bx_i32(il2_call(M_trKids, cur, nullptr), 0);
+        if (cc < 2 || cc > 100) continue;
+
+        std::vector<GVec3> ps;
+        for (int i = 0; i < cc; ++i) {
+            int32_t idx = i;
+            void* a[1] = { &idx };
+            IL2Obj* ch = il2_call(M_trChild, cur, a);
+            if (!ch) continue;
+            GVec3 p = bx_vec(il2_call(M_getPos, ch, nullptr));
+            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+            if (fabsf(p.y - selfPos.y) > nearY) continue;
+            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+            if (sqrtf(dx * dx + dy * dy + dz * dz) < selfTol) continue;   // ourselves
+            bool dup = false;
+            for (size_t j = 0; j < ps.size(); ++j) {
+                float ex = ps[j].x - p.x, ez = ps[j].z - p.z;
+                if (sqrtf(ex * ex + ez * ez) < selfTol) { dup = true; break; }
+            }
+            if (!dup) ps.push_back(p);
+        }
+        if (ps.empty()) continue;
+
+        float sp = 0;
+        for (size_t i = 1; i < ps.size(); ++i) {
+            float dx = ps[i].x - ps[0].x, dz = ps[i].z - ps[0].z;
+            float d = sqrtf(dx * dx + dz * dz);
+            if (d > sp) sp = d;
+        }
+        if (sp < spreadMin) continue;    // bones / small effects, not units
+
+        for (size_t i = 0; i < ps.size(); ++i) {
+            GHero g;
+            g.feet = ps[i];
+            g.head = GVec3{ ps[i].x, ps[i].y + heroH, ps[i].z };
+            g.hp = 100.f;
+            g.name.clear();
+            float dx = ps[i].x - g_campos.x, dy = ps[i].y - g_campos.y, dz = ps[i].z - g_campos.z;
+            g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
+            g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
+            float fnx, fny, hnx, hny;
+            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+            if (okf) g_infrontCount++;
+            if (okf && okh) {
+                g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
+                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                    g.vis = true; g_visCount++;
+                }
+            }
+            out.push_back(g);
+        }
+        dlog("units via transform: %zu (up %d cc %d)", ps.size(), up + 1, cc);
+        return (int)ps.size();
+    }
+    return 0;
+}
+
 static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
     float L = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -756,31 +744,6 @@ static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
     else if (m11 > m22) { float s = sqrtf(1.f + m11 - m00 - m22) * 2.f; o.w = (m02 - m20) / s; o.x = (m01 + m10) / s; o.y = .25f * s; o.z = (m12 + m21) / s; }
     else { float s = sqrtf(1.f + m22 - m00 - m11) * 2.f; o.w = (m10 - m01) / s; o.x = (m02 + m20) / s; o.y = (m12 + m21) / s; o.z = .25f * s; }
     return true;
-}
-
-// FindObjectsOfTypeAll() is expensive (full scene walk), so cache the object list of the
-// selected class and only refresh it twice a second.
-static std::vector<IL2Obj*> g_objCache;
-static IL2Obj* g_objCacheType = nullptr;
-static double  g_objCacheT = 0;
-static int     g_objCacheTotal = 0;
-
-static void obj_cache_refresh(IL2Obj* type, bool force) {
-    if (!type) { g_objCache.clear(); g_objCacheTotal = 0; g_objCacheType = nullptr; return; }
-    double now = CFAbsoluteTimeGetCurrent();
-    if (!force && type == g_objCacheType && now - g_objCacheT < 1.5) return;
-    g_objCacheType = type;
-    g_objCacheT = now;
-    int n = 0;
-    IL2Obj* arr = find_all(type, &n);
-    g_objCacheTotal = n;
-    int lim = n > 160 ? 160 : n;
-    g_objCache.clear();
-    if (lim > 0) g_objCache.reserve(lim);
-    for (int i = 0; i < lim; ++i) {
-        IL2Obj* o = il2_at((IL2Array*)arr, i);
-        if (o) g_objCache.push_back(o);
-    }
 }
 
 static void gm_frame(void) {
@@ -844,15 +807,18 @@ static void gm_frame(void) {
     g_cmUnits = fabsf(g_campos.y) > 50.f;
 
     std::vector<GHero> out;
-    obj_cache_refresh(g_heroType, false);   // cached: heavy scene walk only twice per second
-    g_objcount = g_objCacheTotal;
-    int n = (int)g_objCache.size();
+    IL2Obj* selfTr = nullptr;
+    float selfBest = 1e9f;
+    int n = 0;
+    IL2Obj* arr = find_all(g_heroType, &n);
+    g_objcount = n;
+    if (n > 128) n = 128;
     g_validCount = 0; g_infrontCount = 0; g_visCount = 0; g_moveCount = 0;
     float heroH = g_cmUnits ? 180.f : 1.8f;
     bool compOk = is_component(g_heroCls);
 
     for (int i = 0; i < n; ++i) {
-        IL2Obj* h = g_objCache[i];
+        IL2Obj* h = il2_at((IL2Array*)arr, i);
         if (!h) continue;
         IL2Obj* tr = (compOk && M_getTr) ? il2_call(M_getTr, h, nullptr) : nullptr;
         if (!tr) continue;
@@ -883,6 +849,7 @@ static void gm_frame(void) {
         float dx = f.x - g_campos.x, dy = f.y - g_campos.y, dz = f.z - g_campos.z;
         float raw = sqrtf(dx * dx + dy * dy + dz * dz);
         g.dist = raw / (g_cmUnits ? 100.f : 1.f);
+        if (g.dist < selfBest) { selfBest = g.dist; selfTr = tr; }   // nearest = our own hero
         g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
 
         if (espOn && g_camok) {
@@ -901,6 +868,28 @@ static void gm_frame(void) {
     }
 
     if (g_moveCount > 0) g_lastMoveTime = CFAbsoluteTimeGetCurrent();
+
+    // ENEMIES: units found from our own hero's transform hierarchy. Added on top of the class
+    // list, so the old (working) magnet behaviour stays exactly the same.
+    g_childUnits = 0;
+    if (espOn && g_camok && selfTr) {
+        int ex = extra_units(cam, selfTr, out, sw, sh);
+        if (ex > 0) {
+            g_childUnits = ex;
+            // drop the box on ourselves (class list usually contains only our own hero)
+            GVec3 sp = bx_vec(M_getPos ? il2_call(M_getPos, selfTr, nullptr) : nullptr);
+            float tol = g_cmUnits ? 80.f : 0.8f;
+            std::vector<GHero> keep;
+            keep.reserve(out.size());
+            for (auto& hh : out) {
+                float dx = hh.feet.x - sp.x, dy = hh.feet.y - sp.y, dz = hh.feet.z - sp.z;
+                if (sqrtf(dx * dx + dy * dy + dz * dz) < tol) continue;   // that's us
+                keep.push_back(hh);
+            }
+            out.swap(keep);
+        }
+    }
+
     if (g_visCount > 0) g_lastVisTime = CFAbsoluteTimeGetCurrent();
 
     // deadlock guard: nothing on screen for a while -> forget lock + confidence, cycle again
@@ -944,47 +933,6 @@ static void gm_frame(void) {
     }
 
     g_heroes = std::move(out);
-    if (g_heroes.size() == 1) g_anchorPos = g_heroes[0].feet;   // remember the single object (usually yourself)
-}
-
-// If we are stuck on a class that holds only one object (your own hero), find the class that
-// ALSO contains that same object but has more instances - that is the real hero/unit list.
-static void anchor_switch(void) {
-    static double lastTry = 0;
-    if (g_cands.size() < 2) return;
-    if (g_objcount > 2) return;
-    double now = CFAbsoluteTimeGetCurrent();
-    if (now - lastTry < 8.0) return;   // retry every 8s, cheap
-    lastTry = now;
-    g_anchorTried = true;
-    float lim = g_cmUnits ? 300.f : 3.f;
-    int maxi = (int)g_cands.size(); if (maxi > 12) maxi = 12;   // cap: each find_all is a full scene walk
-    for (int i = 0; i < maxi; ++i) {
-        if ((int)i == g_candIdx) continue;
-        int c2 = 0;
-        IL2Obj* a2 = find_all(type_of(g_cands[i]), &c2);
-        if (c2 < 3 || c2 > 80) continue;
-        bool hit = false;
-        int lim2 = c2 > 80 ? 80 : c2;
-        for (int j = 0; j < lim2; ++j) {
-            IL2Obj* o = il2_at((IL2Array*)a2, j);
-            if (!o) continue;
-            IL2Obj* tr = M_getTr ? il2_call(M_getTr, o, nullptr) : nullptr;
-            if (!tr) continue;
-            GVec3 p = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
-            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-            float dx = p.x - g_anchorPos.x, dy = p.y - g_anchorPos.y, dz = p.z - g_anchorPos.z;
-            if (sqrtf(dx * dx + dy * dy + dz * dz) < lim) { hit = true; break; }
-        }
-        if (hit) {
-            dlog("anchor -> %s n=%d", cname(g_cands[i]).c_str(), c2);
-            set_candidate((int)i);
-            g_manual = true;
-            g_locked = true;
-            g_confident = true;
-            break;
-        }
-    }
 }
 
 static void gm_tick_main(void) {
@@ -1003,9 +951,6 @@ static void gm_tick_main(void) {
 
     // 2) engine is live: camera + drone + esp run every tick, regardless of ESP discovery
     gm_frame();
-
-    // 2b) if locked on a single-object class (your own hero), jump to the class holding all units
-    if (g_inited && g_locked && g_objcount <= 2) anchor_switch();
 
     // 3) build / rebuild hero candidate list when needed
     double now = CFAbsoluteTimeGetCurrent();
@@ -1142,14 +1087,12 @@ static double g_touchT0 = 0;
         NSDictionary* atb = @{ NSFontAttributeName: bf,
                                NSForegroundColorAttributeName: [UIColor colorWithRed:0.6f green:1.f blue:0.6f alpha:1.f] };
 
-        std::string cnStr = (g_cands.empty() || g_candIdx >= (int)g_cands.size())
-                            ? std::string("-") : cname(g_cands[g_candIdx]);
-        const char* cn = cnStr.c_str();
+        const char* cn = (g_cands.empty() || g_candIdx >= (int)g_cands.size()) ? "-" : cname(g_cands[g_candIdx]).c_str();
         int cn2 = (g_candIdx < (int)g_cands.size()) ? g_candCount[g_candIdx] : 0;
         NSString* l1 = [NSString stringWithFormat:@"%s [%d/%zu]", cn, g_cands.empty() ? 0 : g_candIdx + 1, g_cands.size()];
         NSString* l2 = [NSString stringWithFormat:@"n=%d  HOLD=NEXT", cn2];
-        NSString* l3 = [NSString stringWithFormat:@"vis=%d lock=%d cam=%d esp=%d",
-                        g_visCount, g_locked ? 1 : 0, g_camok ? 1 : 0,
+        NSString* l3 = [NSString stringWithFormat:@"vis=%d kid=%d lock=%d cam=%d esp=%d",
+                        g_visCount, g_childUnits, g_locked ? 1 : 0, g_camok ? 1 : 0,
                         pref("TIFFANY_esp_enable", false) ? 1 : 0];
         [l1 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 7) withAttributes:atb];
         [l2 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 27) withAttributes:atb];
