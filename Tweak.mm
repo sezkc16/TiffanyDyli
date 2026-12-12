@@ -1,725 +1,949 @@
 #import <UIKit/UIKit.h>
-#import <Foundation/Foundation.h>
-#include <dlfcn.h>
-#include <mach/mach.h>
-#include <cmath>
-#include <cstdarg>
-#include <cstdio>
-#include <cstring>
-#include <cctype>
-#include <string>
-#include <vector>
-#include <map>
-#include <algorithm>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <zlib.h>
 
-// TIFFANY game module v5
-// drone: native fov captured at enable, restored at disable, zoom 1.6 = normal
-// esp: landscape coords, field-scored candidates, species fallback, cycling
+// TIFFANY — LOCAL UI v0.4 (single file)
+// Floating "T" button -> panel like the screenshot. Everything local:
+// Apply only saves a choice in NSUserDefaults. No internet.
 
-typedef struct { float x, y, z; } GVec3;
-typedef struct { float x, y, z, w; } GQuat;
-
-static bool g_rd(uintptr_t a, void* o, size_t n) {
-    if (!a || !n) return false;
-    vm_size_t got = 0;
-    return vm_read_overwrite(mach_task_self(), (vm_address_t)a,
-                             (mach_vm_size_t)n, (mach_vm_address_t)o, &got) == KERN_SUCCESS && got == n;
-}
-template <typename T> static T g_get(uintptr_t a) { T v{}; g_rd(a, &v, sizeof(T)); return v; }
-
-// ---------------- il2cpp ----------------
-typedef void IL2Domain; typedef void IL2Image; typedef void IL2Class; typedef void IL2Obj;
-typedef void IL2Type; typedef void IL2Method; typedef void IL2Field; typedef void IL2Array;
-
-typedef IL2Domain* (*f_dom)(void);
-typedef const void** (*f_asm)(IL2Domain*, size_t*);
-typedef IL2Image* (*f_img)(const void*);
-typedef const char* (*f_imgname)(IL2Image*);
-typedef IL2Class* (*f_cls)(IL2Image*, const char*, const char*);
-typedef const char* (*f_clsname)(IL2Class*);
-typedef IL2Class* (*f_objcls)(IL2Obj*);
-typedef IL2Field* (*f_field)(IL2Class*, const char*);
-typedef size_t (*f_foff)(IL2Field*);
-typedef IL2Type* (*f_ctype)(IL2Class*);
-typedef IL2Obj* (*f_tobj)(IL2Type*);
-typedef IL2Method* (*f_meth)(IL2Class*, const char*, int);
-typedef IL2Obj* (*f_invoke)(const IL2Method*, void*, void**, IL2Obj**);
-typedef IL2Domain* (*f_attach)(IL2Domain*);
-
-static f_dom P_dom; static f_asm P_asm; static f_img P_img; static f_imgname P_imgname;
-static f_cls P_cls; static f_clsname P_clsname; static f_objcls P_objcls;
-static f_field P_field; static f_foff P_foff; static f_ctype P_ctype; static f_tobj P_tobj;
-static f_meth P_meth; static f_invoke P_invoke; static f_attach P_attach;
-static IL2Domain* g_domain = nullptr;
-
-#define LD(f, n) f = (decltype(f))dlsym(RTLD_DEFAULT, n)
-
-static bool il2_load(void) {
-    LD(P_dom, "il2cpp_domain_get");
-    LD(P_asm, "il2cpp_domain_get_assemblies");
-    LD(P_img, "il2cpp_assembly_get_image");
-    LD(P_imgname, "il2cpp_image_get_name");
-    LD(P_cls, "il2cpp_class_from_name");
-    LD(P_clsname, "il2cpp_class_get_name");
-    LD(P_objcls, "il2cpp_object_get_class");
-    LD(P_field, "il2cpp_class_get_field_from_name");
-    LD(P_foff, "il2cpp_field_get_offset");
-    LD(P_ctype, "il2cpp_class_get_type");
-    LD(P_tobj, "il2cpp_type_get_object");
-    LD(P_meth, "il2cpp_class_get_method_from_name");
-    LD(P_invoke, "il2cpp_runtime_invoke");
-    LD(P_attach, "il2cpp_thread_attach");
-    if (!P_dom || !P_asm || !P_img || !P_cls || !P_meth || !P_invoke) return false;
-    g_domain = P_dom();
-    if (g_domain && P_attach) P_attach(g_domain);
-    return g_domain != nullptr;
-}
-
-static int il2_len(IL2Array* a) { return a ? (int)g_get<int32_t>((uintptr_t)a + 0x18) : 0; }
-static IL2Obj* il2_at(IL2Array* a, int i) {
-    return a ? (IL2Obj*)g_get<uintptr_t>((uintptr_t)a + 0x20 + 8 * (uintptr_t)i) : nullptr;
-}
-static IL2Obj* il2_call(IL2Method* m, void* obj, void** p) {
-    if (!m) return nullptr;
-    IL2Obj* e = nullptr;
-    IL2Obj* r = P_invoke(m, obj, p, &e);
-    return e ? nullptr : r;
-}
-
-// ---------------- state ----------------
-static IL2Image* g_core = nullptr;
-static IL2Class *K_obj = nullptr, *K_comp = nullptr, *K_tr = nullptr, *K_cam = nullptr;
-static IL2Method *M_getTr = nullptr, *M_getPos = nullptr, *M_setRot = nullptr, *M_getRot = nullptr;
-static IL2Method *M_camMain = nullptr, *M_camAll = nullptr, *M_camGetFov = nullptr, *M_camSetFov = nullptr;
-static IL2Method *M_find = nullptr, *M_findBy = nullptr;
-static IL2Obj* g_objType = nullptr;
-static IL2Class* g_heroCls = nullptr;
-static IL2Obj* g_heroType = nullptr;
-static size_t O_hp = 0, O_maxhp = 0, O_name = 0;
-static int g_state = 0;
-static float g_nativeFov = 0;
-static float g_lastApplied = 0;
-static bool g_prevDrone = false;
-static double g_t0 = 0, g_lastBoot = 0;
-
-static std::vector<IL2Class*> g_cands;
-static std::vector<int> g_candCount;
-static int g_candIdx = 0;
-static double g_candSince = 0;
-static int g_imgCount = 0, g_totalObjs = 0, g_enumMode = 0;
-static IL2Class* K_res = nullptr;
-static IL2Method* M_resFind = nullptr;
-
-static std::string g_stage = "boot";
-static std::vector<std::string> g_diag;
-
-static void dlog(const char* fmt, ...) {
-    char buf[512];
-    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
-    if (g_diag.size() < 60) g_diag.push_back(std::string(buf));
-    NSLog(@"[TIFFANY] %s", buf);
-}
-
-static bool pref(const char* k, bool def) {
-    NSString* key = [NSString stringWithUTF8String:k];
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:key];
-    return v ? [[NSUserDefaults standardUserDefaults] boolForKey:key] : def;
-}
-static float preff(const char* k, float def) {
-    NSString* key = [NSString stringWithUTF8String:k];
-    return [[NSUserDefaults standardUserDefaults] objectForKey:key]
-           ? [[NSUserDefaults standardUserDefaults] floatForKey:key] : def;
-}
-static std::string lower(std::string s) {
-    for (auto& c : s) c = (char)tolower((unsigned char)c);
-    return s;
-}
-static bool ci(const std::string& s, const char* t) {
-    return lower(s).find(lower(std::string(t))) != std::string::npos;
-}
-static std::string cname(IL2Class* k) {
-    const char* n = (k && P_clsname) ? P_clsname(k) : nullptr;
-    return n ? std::string(n) : std::string("?");
-}
-static IL2Obj* type_of(IL2Class* k) {
-    if (!k || !P_ctype || !P_tobj) return nullptr;
-    IL2Type* t = P_ctype(k);
-    return t ? P_tobj(t) : nullptr;
-}
-static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
-    *count = 0;
-    if (!typeObj) return nullptr;
-    if (M_find) {
-        void* p[1] = { typeObj };
-        IL2Obj* a = il2_call(M_find, nullptr, p);
-        *count = il2_len((IL2Array*)a);
-        if (*count > 0) { g_enumMode = 1; return a; }
-    }
-    if (M_findBy) {
-        int32_t sm = 0;
-        void* p[2] = { typeObj, &sm };
-        IL2Obj* a = il2_call(M_findBy, nullptr, p);
-        *count = il2_len((IL2Array*)a);
-        if (*count > 0) { g_enumMode = 2; return a; }
-    }
-    if (M_resFind) {
-        void* p[1] = { typeObj };
-        IL2Obj* a = il2_call(M_resFind, nullptr, p);
-        *count = il2_len((IL2Array*)a);
-        if (*count > 0) { g_enumMode = 3; return a; }
-    }
-    return nullptr;
-}
-
-// ---------------- boot / discover ----------------
-static void write_diag(void) {
-    NSMutableString* s = [NSMutableString string];
-    [s appendFormat:@"stage: %s\n", g_stage.c_str()];
-    for (auto& l : g_diag) [s appendFormat:@"%s\n", l.c_str()];
-    NSString* docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString* p = [docs stringByAppendingPathComponent:@"tiffany_diag.txt"];
-    [s writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSLog(@"[TIFFANY] diag -> %@", p);
-}
-
-static void set_candidate(int i) {
-    if (g_cands.empty()) return;
-    if (i < 0) i = 0;
-    if (i >= (int)g_cands.size()) i = 0;
-    g_candIdx = i;
-    g_heroCls = g_cands[i];
-    g_heroType = type_of(g_heroCls);
-    g_candSince = CFAbsoluteTimeGetCurrent();
-    NSLog(@"[TIFFANY] candidate %d/%zu %s", i + 1, g_cands.size(), cname(g_heroCls).c_str());
-}
-
-static void boot_once(void) {
-    g_diag.clear();
-    dlog("esp:%d aim:%d drone:%d zoom:%.1f",
-         pref("TIFFANY_esp_enable", false) ? 1 : 0,
-         pref("TIFFANY_aim_enable", false) ? 1 : 0,
-         pref("TIFFANY_drone_enable", false) ? 1 : 0,
-         preff("TIFFANY_drone_zoom", 1.6f));
-
-    if (!P_dom && !il2_load()) { g_stage = "no il2cpp symbols"; dlog("il2cpp: MISSING"); return; }
-    dlog("il2cpp: ok");
-
-    size_t n = 0;
-    const void** asms = P_asm(g_domain, &n);
-    g_imgCount = (int)n;
-    dlog("images: %zu", n);
-
-    g_core = nullptr;
-    for (size_t i = 0; i < n; ++i) {
-        IL2Image* im = P_img(asms[i]);
-        if (!im) continue;
-        const char* nm = P_imgname(im);
-        if (nm && strstr(nm, "UnityEngine.CoreModule")) { g_core = im; break; }
-    }
-    if (!g_core) { g_stage = "no CoreModule"; dlog("core: MISSING"); return; }
-    dlog("core: ok");
-
-    K_obj  = P_cls(g_core, "UnityEngine", "Object");
-    K_comp = P_cls(g_core, "UnityEngine", "Component");
-    K_tr   = P_cls(g_core, "UnityEngine", "Transform");
-    K_cam  = P_cls(g_core, "UnityEngine", "Camera");
-    K_res  = P_cls(g_core, "UnityEngine", "Resources");
-    dlog("cls: obj=%d comp=%d tr=%d cam=%d res=%d", K_obj ? 1 : 0, K_comp ? 1 : 0, K_tr ? 1 : 0, K_cam ? 1 : 0, K_res ? 1 : 0);
-    if (!K_obj || !K_cam) { g_stage = "no Object/Camera"; return; }
-
-    M_getTr     = K_comp ? P_meth(K_comp, "get_transform", 0) : nullptr;
-    M_getPos    = K_tr ? P_meth(K_tr, "get_position", 0) : nullptr;
-    M_setRot    = K_tr ? P_meth(K_tr, "set_rotation", 1) : nullptr;
-    M_getRot    = K_tr ? P_meth(K_tr, "get_rotation", 0) : nullptr;
-    M_camMain   = P_meth(K_cam, "get_main", 0);
-    M_camAll    = P_meth(K_cam, "get_allCameras", 0);
-    M_camGetFov = P_meth(K_cam, "get_fieldOfView", 0);
-    M_camSetFov = P_meth(K_cam, "set_fieldOfView", 1);
-    M_find      = P_meth(K_obj, "FindObjectsOfType", 1);
-    M_findBy    = P_meth(K_obj, "FindObjectsByType", 2);
-    M_resFind   = K_res ? P_meth(K_res, "FindObjectsOfTypeAll", 1) : nullptr;
-    dlog("meth: tr=%d pos=%d rot=%d find=%d findBy=%d cam=%d resFind=%d",
-         M_getTr ? 1 : 0, M_getPos ? 1 : 0, M_getRot ? 1 : 0,
-         M_find ? 1 : 0, M_findBy ? 1 : 0, M_camMain ? 1 : 0, M_resFind ? 1 : 0);
-
-    IL2Obj* cam = M_camMain ? il2_call(M_camMain, nullptr, nullptr) : nullptr;
-    int all = 0;
-    if (M_camAll) all = il2_len((IL2Array*)il2_call(M_camAll, nullptr, nullptr));
-    dlog("cam: main=%d all=%d", cam ? 1 : 0, all);
-    if (cam) {
-        IL2Obj* ctr = M_getTr ? il2_call(M_getTr, cam, nullptr) : nullptr;
-        if (ctr && M_getPos) {
-            GVec3 cp = { 0, 0, 0 };
-            g_rd((uintptr_t)il2_call(M_getPos, ctr, nullptr) + 0x10, &cp, sizeof(cp));
-            float fov = 0;
-            if (M_camGetFov) g_rd((uintptr_t)il2_call(M_camGetFov, cam, nullptr) + 0x10, &fov, sizeof(fov));
-            if (g_nativeFov <= 0 && fov > 1) g_nativeFov = fov;
-            dlog("campos: %.0f,%.0f,%.0f fov:%.0f", cp.x, cp.y, cp.z, fov);
-        }
-    }
-
-    g_objType = type_of(K_obj);
-    if (!g_objType) dlog("type(obj): NULL");
-    int cnt = 0;
-    IL2Obj* arr = find_all(g_objType, &cnt);
-    g_totalObjs = cnt;
-    dlog("objects: %d enum:%d", cnt, g_enumMode);
-    if (!arr || cnt <= 0) { g_stage = "FindObjectsOfType=0"; write_diag(); return; }
-
-    std::map<IL2Class*, int> hist;
-    int scan = cnt > 8000 ? 8000 : cnt;
-    for (int i = 0; i < scan; ++i) {
-        IL2Obj* o = il2_at((IL2Array*)arr, i);
-        if (!o) continue;
-        IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
-        if (k) hist[k]++;
-    }
-
-    struct Cand { int score; int dist; int count; IL2Class* k; };
-    std::vector<Cand> cs;
-    for (auto& e : hist) {
-        std::string nm = cname(e.first);
-        if (e.second < 1 || e.second > 120) continue;
-        if (ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") || ci(nm, "skin") ||
-            ci(nm, "info") || ci(nm, "manager") || ci(nm, "ui") || ci(nm, "text") ||
-            ci(nm, "sprite") || ci(nm, "material") || ci(nm, "shader") || ci(nm, "audio") ||
-            ci(nm, "font") || ci(nm, "clip") || ci(nm, "texture") || ci(nm, "mesh") ||
-            ci(nm, "loading") || ci(nm, "camera") || ci(nm, "image") || ci(nm, "render")) continue;
-
-        int sc = 0;
-        if (ci(nm, "hero")) sc = 100;
-        else if (ci(nm, "actor")) sc = 80;
-        else if (ci(nm, "character")) sc = 70;
-        else if (ci(nm, "unit")) sc = 60;
-        else if (ci(nm, "player")) sc = 50;
-        else if (ci(nm, "battle")) sc = 40;
-        else if (ci(nm, "monster") || ci(nm, "minion") || ci(nm, "creep") || ci(nm, "tower")) sc = 20;
-
-        IL2Class* k = e.first;
-        int fsc = 0;
-        if (P_field) {
-            if (P_field(k, "hp") || P_field(k, "Hp") || P_field(k, "HP") ||
-                P_field(k, "health") || P_field(k, "HpValue") || P_field(k, "curHp")) fsc += 40;
-            if (P_field(k, "name") || P_field(k, "playerName") ||
-                P_field(k, "heroName") || P_field(k, "nickName")) fsc += 40;
-            if (P_field(k, "team") || P_field(k, "camp") || P_field(k, "side") ||
-                P_field(k, "teamId")) fsc += 20;
-        }
-        if (sc == 0 && fsc == 0) continue;
-
-        int dist = e.second > 10 ? e.second - 10 : 10 - e.second;
-        cs.push_back(Cand{ sc + fsc, dist, e.second, k });
-    }
-    std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
-        if (a.score != b.score) return a.score > b.score;
-        if (a.dist != b.dist) return a.dist < b.dist;
-        return a.count > b.count;
-    });
-
-    g_cands.clear();
-    g_candCount.clear();
-    for (size_t i = 0; i < cs.size() && i < 40; ++i) {
-        g_cands.push_back(cs[i].k);
-        g_candCount.push_back(cs[i].count);
-    }
-    dlog("cands: %zu", g_cands.size());
-    for (size_t i = 0; i < g_cands.size(); ++i)
-        dlog(" #%zu n=%d %s", i, g_candCount[i], cname(g_cands[i]).c_str());
-
-    if (g_cands.empty()) { g_stage = "no hero class"; dlog("RESULT: no class"); write_diag(); return; }
-
-    set_candidate(0);
-
-    const char* hn[] = { "hp", "health", "Hp", "HP", "HpValue", "curHp" };
-    const char* mn[] = { "maxHp", "maxHealth", "max_hp", "HpMax", "hpMax" };
-    const char* nn[] = { "name", "playerName", "heroName", "nickName" };
-    for (int i = 0; i < 6 && !O_hp; ++i) { IL2Field* f = P_field(g_heroCls, hn[i]); if (f) O_hp = P_foff(f); }
-    for (int i = 0; i < 5 && !O_maxhp; ++i) { IL2Field* f = P_field(g_heroCls, mn[i]); if (f) O_maxhp = P_foff(f); }
-    for (int i = 0; i < 4 && !O_name; ++i) { IL2Field* f = P_field(g_heroCls, nn[i]); if (f) O_name = P_foff(f); }
-    dlog("hp=%zu max=%zu name=%zu", O_hp, O_maxhp, O_name);
-
-    g_state = 2;
-    g_stage = "READY";
-    dlog("RESULT: ready (%s)", cname(g_heroCls).c_str());
-    write_diag();
-}
-
-// ---------------- frame ----------------
-static GVec3 bx_vec(IL2Obj* o) {
-    GVec3 v{};
-    if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
-    return v;
-}
-static GQuat bx_quat(IL2Obj* o) {
-    GQuat q{ 0, 0, 0, 1 };
-    if (o) g_rd((uintptr_t)o + 0x10, &q, sizeof(q));
-    return q;
-}
-static float bx_f(IL2Obj* o, float d) {
-    float v = d;
-    if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
-    return v;
-}
-static std::string rd_name(uintptr_t str) {
-    if (!str) return "";
-    int len = g_get<int32_t>(str + 0x10);
-    if (len <= 0 || len > 64) return "";
-    std::string s((size_t)len, '?');
-    for (int i = 0; i < len; ++i) {
-        uint16_t c = g_get<uint16_t>(str + 0x14 + (uintptr_t)i * 2);
-        if (c >= 32 && c < 127) s[i] = (char)c;
-    }
-    return s;
-}
-
-struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hx, hy, fx, fy; };
-static std::vector<GHero> g_heroes;
-static GVec3 g_campos;
-static GQuat g_camrot;
-static float g_camfov = 90;
-static bool g_camok = false;
-static int g_objcount = 0, g_visCount = 0;
-static int g_scrW = 0, g_scrH = 0;
-static CGFloat g_scale = 2;
-
-static bool w2s(const GVec3& p, int w, int h, float& ox, float& oy) {
-    if (!g_camok) return false;
-    GQuat inv{ -g_camrot.x, -g_camrot.y, -g_camrot.z, g_camrot.w };
-    GVec3 d{ p.x - g_campos.x, p.y - g_campos.y, p.z - g_campos.z };
-    float tx = 2 * (inv.y * d.z - inv.z * d.y);
-    float ty = 2 * (inv.z * d.x - inv.x * d.z);
-    float tz = 2 * (inv.x * d.y - inv.y * d.x);
-    float rx = d.x + inv.w * tx + (inv.y * tz - inv.z * ty);
-    float ry = d.y + inv.w * ty + (inv.z * tx - inv.x * tz);
-    float rz = d.z + inv.w * tz + (inv.x * ty - inv.y * tx);
-    if (rz < 1.f) return false;
-    float th = tanf(g_camfov * 3.14159265f / 180.f * 0.5f);
-    float asp = (float)w / (float)h;
-    ox = (rx / (rz * th * asp) * 0.5f + 0.5f) * w;
-    oy = (0.5f - ry / (rz * th) * 0.5f) * h;
-    return true;
-}
-static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
-    float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
-    float L = sqrtf(dx * dx + dy * dy + dz * dz);
-    if (L < 1e-4f) return false;
-    float fx = dx / L, fy = dy / L, fz = dz / L;
-    float rx = fz, rz = -fx, rl = sqrtf(rx * rx + rz * rz);
-    if (rl < 1e-4f) { rx = 1; rz = 0; rl = 1; }
-    rx /= rl; rz /= rl;
-    float ry = 0;
-    float ux = fy * rz - fz * ry, uy = fz * rx - fx * rz, uz = fx * ry - fy * rx;
-    float m00 = rx, m01 = ux, m02 = fx;
-    float m10 = ry, m11 = uy, m12 = fy;
-    float m20 = rz, m21 = uz, m22 = fz;
-    float tr = m00 + m11 + m22;
-    if (tr > 0) { float s = sqrtf(tr + 1.f) * 2.f; o.w = .25f * s; o.x = (m21 - m12) / s; o.y = (m02 - m20) / s; o.z = (m10 - m01) / s; }
-    else if (m00 > m11 && m00 > m22) { float s = sqrtf(1.f + m00 - m11 - m22) * 2.f; o.w = (m21 - m12) / s; o.x = .25f * s; o.y = (m01 + m10) / s; o.z = (m02 + m20) / s; }
-    else if (m11 > m22) { float s = sqrtf(1.f + m11 - m00 - m22) * 2.f; o.w = (m02 - m20) / s; o.x = (m01 + m10) / s; o.y = .25f * s; o.z = (m12 + m21) / s; }
-    else { float s = sqrtf(1.f + m22 - m00 - m11) * 2.f; o.w = (m10 - m01) / s; o.x = (m02 + m20) / s; o.y = (m12 + m21) / s; o.z = .25f * s; }
-    return true;
-}
-
-static void gm_frame(void) {
-    bool espOn   = pref("TIFFANY_esp_enable", false);
-    bool aimOn   = pref("TIFFANY_aim_enable", false);
-    bool droneOn = pref("TIFFANY_drone_enable", false);
-    float zoom   = preff("TIFFANY_drone_zoom", 1.6f);
-    float aimFov = preff("TIFFANY_aim_fov", 120.f);
-
-    int sw = g_scrW, sh = g_scrH;
-    if (sw <= 0 || sh <= 0) {
-        CGRect nb = [UIScreen mainScreen].nativeBounds;
-        sw = (int)nb.size.width; sh = (int)nb.size.height;
-        if (sw <= 0 || sh <= 0) { sw = 1170; sh = 2532; }
-    }
-
-    IL2Obj* cam = M_camMain ? il2_call(M_camMain, nullptr, nullptr) : nullptr;
-    if (!cam && M_camAll) {
-        IL2Array* a = (IL2Array*)il2_call(M_camAll, nullptr, nullptr);
-        if (il2_len(a) > 0) cam = il2_at(a, 0);
-    }
-    IL2Obj* ctr = (cam && M_getTr) ? il2_call(M_getTr, cam, nullptr) : nullptr;
-    if (ctr) {
-        g_campos = bx_vec(M_getPos ? il2_call(M_getPos, ctr, nullptr) : nullptr);
-        g_camrot = bx_quat(M_getRot ? il2_call(M_getRot, ctr, nullptr) : nullptr);
-        float cur = bx_f(M_camGetFov ? il2_call(M_camGetFov, cam, nullptr) : nullptr, 90.f);
-
-        if (droneOn) {
-            if (!g_prevDrone || g_nativeFov <= 0) g_nativeFov = cur;
-            else if (g_lastApplied > 0 && fabsf(cur - g_lastApplied) > 1.0f) g_nativeFov = cur;
-            float factor = zoom / 1.6f;
-            if (factor < 0.35f) factor = 0.35f;
-            if (factor > 2.5f) factor = 2.5f;
-            float f = g_nativeFov * factor;
-            if (f < 20) f = 20;
-            if (f > 140) f = 140;
-            if (M_camSetFov) { void* a[1] = { &f }; il2_call(M_camSetFov, cam, a); }
-            g_camfov = f;
-            g_lastApplied = f;
-        } else {
-            if (g_prevDrone && g_nativeFov > 0) {
-                float f = g_nativeFov;
-                if (fabsf(cur - f) > 0.5f && M_camSetFov) {
-                    void* a[1] = { &f };
-                    il2_call(M_camSetFov, cam, a);
-                }
-                g_camfov = f;
-            } else {
-                g_camfov = cur;
-                g_nativeFov = cur;
-            }
-            g_lastApplied = 0;
-        }
-        g_prevDrone = droneOn;
-        g_camok = true;
-    } else {
-        g_camok = false;
-    }
-
-    std::vector<GHero> out;
-    int n = 0;
-    IL2Obj* arr = find_all(g_heroType, &n);
-    g_objcount = n;
-    if (n > 128) n = 128;
-    for (int i = 0; i < n; ++i) {
-        IL2Obj* h = il2_at((IL2Array*)arr, i);
-        if (!h) continue;
-        IL2Obj* tr = M_getTr ? il2_call(M_getTr, h, nullptr) : nullptr;
-        if (!tr) continue;
-        GVec3 f = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
-        if (f.x == 0 && f.y == 0 && f.z == 0) continue;
-        GHero g;
-        g.feet = f;
-        g.head = GVec3{ f.x, f.y + 1.9f, f.z };
-        g.hp = O_hp ? g_get<float>((uintptr_t)h + O_hp) : 100.f;
-        if (O_name) g.name = rd_name(g_get<uintptr_t>((uintptr_t)h + O_name));
-        float dx = f.x - g_campos.x, dy = f.y - g_campos.y, dz = f.z - g_campos.z;
-        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / 100.f;
-        g.vis = false; g.hx = g.hy = g.fx = g.fy = 0;
-        if (espOn && g_camok) {
-            float hx, hy, fx2, fy2;
-            if (w2s(g.head, sw, sh, hx, hy) && w2s(g.feet, sw, sh, fx2, fy2) && fy2 > hy) {
-                g.hx = hx; g.hy = hy; g.fx = fx2; g.fy = fy2; g.vis = true;
-            }
-        }
-        out.push_back(g);
-    }
-    g_visCount = 0;
-    for (auto& g : out) if (g.vis) g_visCount++;
-
-    if (espOn && g_cands.size() > 1) {
-        double now = CFAbsoluteTimeGetCurrent();
-        if (g_visCount == 0 && now - g_candSince > 3.0) set_candidate(g_candIdx + 1);
-    }
-
-    if (aimOn && g_camok && ctr && !out.empty()) {
-        GHero* best = nullptr;
-        float bd = aimFov;
-        for (auto& g : out) {
-            if (!g.vis) continue;
-            float cx = g.hx - sw * .5f, cy = g.hy - sh * .5f;
-            float dd = sqrtf(cx * cx + cy * cy);
-            if (dd < bd) { bd = dd; best = &g; }
-        }
-        if (best) {
-            GQuat q;
-            if (look_quat(g_campos, best->head, q) && M_setRot) {
-                void* a[1] = { &q };
-                il2_call(M_setRot, ctr, a);
-            }
-        }
-    }
-
-    g_heroes = std::move(out);
-}
-
-static void gm_tick_main(void) {
-    if (![NSThread isMainThread]) return;
-    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
-    if (g_state >= 2) { gm_frame(); return; }
-    double now = CFAbsoluteTimeGetCurrent();
-    if (now - g_lastBoot < 5.0) return;
-    g_lastBoot = now;
-    if (g_state == 0 || g_t0 == 0) g_t0 = now;
-    boot_once();
-}
-
-// ---------------- overlay ----------------
-@interface GView : UIView @end
-@implementation GView
-- (void)drawRect:(CGRect)rect {
-    CGContextRef c = UIGraphicsGetCurrentContext();
-    if (!c) return;
-
-    UIFont* f = [UIFont fontWithName:@"Menlo" size:10];
-    if (!f) f = [UIFont boldSystemFontOfSize:10];
-    NSDictionary* at = @{ NSFontAttributeName: f,
-                          NSForegroundColorAttributeName: [UIColor colorWithRed:0.45f green:1.f blue:0.45f alpha:1.f] };
-
-    char info[640];
-    if (g_state >= 2) {
-        snprintf(info, sizeof(info),
-                 "V5 %s\ncls:%s [%d/%zu] obj:%d vis:%d\ncam:%d fov:%.0f nf:%.0f\nimg:%d objs:%d enum:%d cands:%zu\nesp:%d drone:%d zoom:%.1f\nhp:%zu name:%zu",
-                 g_stage.c_str(),
-                 cname(g_heroCls).c_str(), g_candIdx + 1, g_cands.size(),
-                 g_objcount, g_visCount,
-                 g_camok ? 1 : 0, g_camfov, g_nativeFov,
-                 g_imgCount, g_totalObjs, g_enumMode, g_cands.size(),
-                 pref("TIFFANY_esp_enable", false) ? 1 : 0,
-                 pref("TIFFANY_drone_enable", false) ? 1 : 0,
-                 preff("TIFFANY_drone_zoom", 1.6f),
-                 O_hp, O_name);
-    } else {
-        snprintf(info, sizeof(info), "V5 %s\nimg:%d objs:%d enum:%d",
-                 g_stage.c_str(), g_imgCount, g_totalObjs, g_enumMode);
-    }
-    NSString* ls = [NSString stringWithUTF8String:info];
-    CGSize lsz = [ls sizeWithAttributes:at];
-    CGContextSetRGBFillColor(c, 0, 0, 0, 0.65);
-    CGContextFillRect(c, CGRectMake(4, 4, lsz.width + 10, lsz.height + 10));
-    [ls drawAtPoint:CGPointMake(9, 9) withAttributes:at];
-
-    double now = CFAbsoluteTimeGetCurrent();
-    bool showPages = !g_diag.empty() && (g_state < 2 || now - g_t0 < 45.0);
-    if (showPages) {
-        int per = 8;
-        int total = (int)g_diag.size();
-        int pages = (total + per - 1) / per;
-        if (pages < 1) pages = 1;
-        double t = now - g_t0;
-        int page = pages ? (int)((long long)(t / 3.0) % pages) : 0;
-        NSMutableString* s = [NSMutableString stringWithFormat:@"[%d/%d] %s\n", page + 1, pages, g_stage.c_str()];
-        for (int i = page * per; i < (page + 1) * per && i < total; ++i)
-            [s appendFormat:@"%s\n", g_diag[i].c_str()];
-        CGSize sz = [s sizeWithAttributes:at];
-        CGContextSetRGBFillColor(c, 0, 0, 0, 0.6);
-        CGContextFillRect(c, CGRectMake(4, 4 + lsz.height + 12, sz.width + 8, sz.height + 8));
-        [s drawAtPoint:CGPointMake(8, 4 + lsz.height + 16) withAttributes:at];
-    }
-
-    if (!pref("TIFFANY_esp_enable", false)) return;
-    bool box = pref("TIFFANY_esp_box", true);
-    bool nm  = pref("TIFFANY_esp_name", true);
-    bool hp  = pref("TIFFANY_esp_health", true);
-    bool ds  = pref("TIFFANY_esp_distance", true);
-    bool ln  = pref("TIFFANY_esp_lines", true);
-    CGFloat scale = g_scale > 0 ? g_scale : [UIScreen mainScreen].nativeScale;
-    for (auto& g : g_heroes) {
-        if (!g.vis) continue;
-        CGFloat x = g.hx / scale, y = g.hy / scale, fe = g.fy / scale;
-        CGFloat h = fe - y;
-        if (h < 4) continue;
-        CGFloat w = h * .42f, lx = x - w * .5f;
-        if (box) {
-            CGContextSetLineWidth(c, 1.5);
-            CGContextSetRGBStrokeColor(c, 1, 1, 1, .9);
-            CGContextStrokeRect(c, CGRectMake(lx, y, w, h));
-        }
-        if (hp) {
-            CGFloat hh = h * MIN(1.f, MAX(0.f, g.hp / 100.f));
-            CGContextSetRGBFillColor(c, 0, 0, 0, .55);
-            CGContextFillRect(c, CGRectMake(lx - 8, y, 3, h));
-            CGContextSetRGBFillColor(c, 0, 1, 0, .95);
-            CGContextFillRect(c, CGRectMake(lx - 8, y + (h - hh), 3, hh));
-        }
-        if (ln) {
-            CGContextSetRGBStrokeColor(c, 1, 1, 1, .25);
-            CGContextSetLineWidth(c, 1);
-            CGContextMoveToPoint(c, rect.size.width * .5f, rect.size.height);
-            CGContextAddLineToPoint(c, x, fe);
-            CGContextStrokePath(c);
-        }
-        if (nm && !g.name.empty()) {
-            NSString* s = [NSString stringWithUTF8String:g.name.c_str()];
-            if (s) [s drawAtPoint:CGPointMake(lx, y - 15)
-                    withAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:11],
-                                      NSForegroundColorAttributeName: [UIColor whiteColor] }];
-        }
-        if (ds) {
-            NSString* s = [NSString stringWithFormat:@"%dM", (int)g.dist];
-            [s drawAtPoint:CGPointMake(lx, y - 28)
-             withAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:10],
-                               NSForegroundColorAttributeName: [UIColor yellowColor] }];
-        }
-    }
-}
+static UIColor *C(uint32_t h){return [UIColor colorWithRed:((h>>16)&255)/255.0 green:((h>>8)&255)/255.0 blue:(h&255)/255.0 alpha:1];}
+static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:s weight:UIImageSymbolWeightSemibold]];}
+// Skin pack hosted on GitHub (upload Skins/Alucard_Star_Wars.zip to the repo)
+static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/sezkc16/TiffanyDyli/main/Skins/Alucard%20Star%20Wars%20by%20Toji_iOS.zip";
+@interface Tiff : NSObject
+@property (nonatomic,strong) UIWindow *win;
+@property (nonatomic,strong) UIButton *floatBtn,*restoreBtn,*closeBtn;
+@property (nonatomic,strong) UIView *panel,*side,*content,*gridBox;
+@property (nonatomic,strong) UIScrollView *grid,*sideScroll;
+@property (nonatomic,strong) UILabel *sub,*status;
+@property (nonatomic,strong) UITextField *search;
+@property (nonatomic,strong) NSArray *menu;
+@property (nonatomic,strong) NSMutableArray *sideBtns;
+@property (nonatomic,assign) NSInteger sec;
+@property (nonatomic,strong) NSString *q;
+@property (nonatomic,assign) BOOL show,installed;
+@property (nonatomic,strong) UITextField *licenseField;
+@property (nonatomic,strong) UILabel *licenseStatus;
+// method declarations (silences -Wobjc-method-access, needed when a
+// method is messagesent before its definition further down the file)
+- (void)rotated; - (UIWindow*)findWin; - (void)install; - (void)tryInstall:(NSInteger)n;
+- (void)makeFloat; - (void)dragFloat:(UIPanGestureRecognizer*)g; - (void)tapFloat;
+- (CGFloat)sideW; - (void)layout; - (void)makePanel; - (void)makeSide;
+- (void)sideStyles; - (void)sideTap:(UIButton*)b; - (void)close; - (void)showPanelBy:(BOOL)show;
+- (void)toast:(NSString*)text; - (NSString*)title; - (NSString*)heroName;
+- (NSString*)key:(NSString*)skin; - (void)build;
+- (void)searchChanged:(UITextField*)f; - (void)fillGrid;
+- (void)applyTap:(UIButton*)b; - (void)restoreAll;
+- (BOOL)isImportSection; - (NSString*)importFolder; - (NSArray*)importedFiles;
+- (void)fillImported;
+- (UIView*)importCard:(NSString*)file w:(CGFloat)w h:(CGFloat)h idx:(NSInteger)idx;
+- (void)buildSettingsInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (UIView*)settingsSwitchRowY:(CGFloat)y width:(CGFloat)cw title:(NSString*)title subtitle:(NSString*)subtitle on:(BOOL)on action:(SEL)sel;
+- (void)streamerToggled:(UISwitch*)sw; - (void)hapticsToggled:(UISwitch*)sw;
+- (void)opacityChanged:(UISlider*)sl; - (void)activateLicenseTapped:(UIButton*)btn;
+- (void)threeFingerTapped:(UITapGestureRecognizer*)g;
+- (void)buildESPInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (void)buildAimInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (void)espToggled:(UISwitch*)sw; - (void)aimToggled:(UISwitch*)sw;
+- (void)aimFovChanged:(UISlider*)sl; - (void)aimSmoothChanged:(UISlider*)sl;
+- (void)aimPartChanged:(UISegmentedControl*)sc;
+- (void)buildDroneInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (void)droneToggled:(UISwitch*)sw; - (void)droneZoomChanged:(UISlider*)sl; - (void)droneFovChanged:(UISlider*)sl;
+- (UIView*)makePackCardWithWidth:(CGFloat)w height:(CGFloat)h;
+- (void)packApplyTapped:(UIButton*)btn;
+- (void)packRestoreTapped:(UIButton*)btn;
+- (void)downloadAndApplyPack; - (void)applyExtractedPack:(NSString*)extractDir;
+- (BOOL)extractPackAtPath:(NSString*)zipPath toFolder:(NSString*)destDir error:(NSString**)outErr;
+- (NSString*)packRelativePath:(NSString*)name;
+- (NSString*)findGameAssetsRoot;
+- (NSInteger)replacePackFilesFromDir:(NSString*)packDir gameRoot:(NSString*)root;
+- (void)restorePackFiles;
 @end
 
-@interface GLayer : NSObject
-@property (nonatomic, strong) UIWindow* win;
-@property (nonatomic, strong) GView* view;
-@property (nonatomic, strong) CADisplayLink* link;
-@end
-
-@implementation GLayer
-+ (instancetype)shared {
-    static GLayer* s;
-    static dispatch_once_t o;
-    dispatch_once(&o, ^{ s = [[GLayer alloc] init]; });
-    return s;
+@implementation Tiff
++ (instancetype)shared{static Tiff *t;static dispatch_once_t o;dispatch_once(&o,^{t=[[self alloc]init];});return t;}
+- (instancetype)init{
+  self=[super init];
+  if(self){
+    _sec=0;_q=@"";
+    _menu=@[@"Skins",@"Recall Effects",@"Drone View",@"Elimination",@"ESP",@"Aim Assist",@"Settings"];
+    _sideBtns=[NSMutableArray array];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(rotated) name:UIDeviceOrientationDidChangeNotification object:nil];
+  }
+  return self;
 }
-- (UIWindow*)findWin {
-    if (@available(iOS 13.0, *)) {
-        for (UIScene* sc in [UIApplication sharedApplication].connectedScenes) {
-            if ([sc isKindOfClass:[UIWindowScene class]] &&
-                sc.activationState == UISceneActivationStateForegroundActive) {
-                UIWindowScene* ws = (UIWindowScene*)sc;
-                for (UIWindow* w in ws.windows) if (w.isKeyWindow) return w;
-                return ws.windows.firstObject;
-            }
-        }
+- (void)rotated{if(self.panel&&!self.panel.hidden){[self layout];[self build];}}
+- (UIWindow*)findWin{
+  if(@available(iOS 13.0,*)){
+    for(UIScene *sc in [UIApplication sharedApplication].connectedScenes){
+      if([sc isKindOfClass:[UIWindowScene class]]&&sc.activationState==UISceneActivationStateForegroundActive){
+        UIWindowScene *ws=(UIWindowScene*)sc;
+        for(UIWindow *w in ws.windows)if(w.isKeyWindow)return w;
+        return ws.windows.firstObject;
+      }
     }
+  }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return [UIApplication sharedApplication].windows.firstObject;
+  return [UIApplication sharedApplication].windows.firstObject;
 #pragma clang diagnostic pop
 }
-- (void)start {
-    if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
-    UIWindow* w = [self findWin];
-    if (!w) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [self start]; });
-        return;
-    }
-    if (self.win != w) {
-        [self.view removeFromSuperview];
-        self.win = w;
-        self.view = [[GView alloc] initWithFrame:w.bounds];
-        self.view.backgroundColor = [UIColor clearColor];
-        self.view.opaque = NO;
-        self.view.userInteractionEnabled = NO;
-        self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [w addSubview:self.view];
-        if (!self.link) {
-            self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-            [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-        }
-    }
-    self.view.frame = self.win.bounds;
-    [self.win bringSubviewToFront:self.view];
+- (void)install{if(self.installed)return;self.installed=YES;[self tryInstall:0];}
+- (void)tryInstall:(NSInteger)n{
+  UIWindow *w=[self findWin];
+  if(!w){if(n<30){dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [self tryInstall:n+1]; });}return;}
+  self.win=w;[self makeFloat];[self makePanel];
+  NSLog(@"[TIFFANY] UI installed");
 }
-- (void)tick:(CADisplayLink*)l {
-    CGRect b = self.view.bounds;
-    CGFloat sc = [UIScreen mainScreen].nativeScale;
-    if (b.size.width > 0 && b.size.height > 0) {
-        g_scale = sc > 0 ? sc : 2;
-        g_scrW = (int)(b.size.width * g_scale);
-        g_scrH = (int)(b.size.height * g_scale);
+- (void)makeFloat{
+  UIButton *b=[UIButton buttonWithType:UIButtonTypeCustom];
+  b.frame=CGRectMake(14,100,50,50);b.layer.cornerRadius=25;
+  b.backgroundColor=[C(0x10231A)colorWithAlphaComponent:0.92];
+  b.layer.borderWidth=1.5;b.layer.borderColor=C(0x2EE66B).CGColor;
+  b.layer.shadowColor=UIColor.blackColor.CGColor;b.layer.shadowOpacity=0.35;b.layer.shadowRadius=8;
+  [b setTitle:@"T" forState:UIControlStateNormal];
+  [b setTitleColor:C(0x2EE66B) forState:UIControlStateNormal];
+  b.titleLabel.font=[UIFont systemFontOfSize:23 weight:UIFontWeightBlack];
+  [b addTarget:self action:@selector(tapFloat) forControlEvents:UIControlEventTouchUpInside];
+  [b addGestureRecognizer:[[UIPanGestureRecognizer alloc]initWithTarget:self action:@selector(dragFloat:)]];
+  self.floatBtn=b;
+  b.hidden=[[NSUserDefaults standardUserDefaults]boolForKey:@"TIFFANY_streamer"];
+  [self.win addSubview:b];
+  UITapGestureRecognizer *tg=[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(threeFingerTapped:)];
+  tg.numberOfTouchesRequired=3;tg.numberOfTapsRequired=2;tg.cancelsTouchesInView=NO;
+  [self.win addGestureRecognizer:tg];
+}
+- (void)threeFingerTapped:(UITapGestureRecognizer*)g{
+  if(g.state!=UIGestureRecognizerStateRecognized) return;
+  BOOL streamer=[[NSUserDefaults standardUserDefaults]boolForKey:@"TIFFANY_streamer"];
+  if(streamer){
+    self.floatBtn.hidden=!self.floatBtn.hidden;
+    [self.win bringSubviewToFront:self.floatBtn];
+    NSLog(@"[TIFFANY] Streamer mode: icon %@", self.floatBtn.hidden?@"hidden":@"shown");
+  }else{
+    [self showPanelBy:!self.show];
+  }
+}
+- (void)dragFloat:(UIPanGestureRecognizer*)g{
+  UIView *w=self.floatBtn.superview;CGPoint t=[g translationInView:w];
+  CGRect f=self.floatBtn.frame;f.origin.x+=t.x;f.origin.y+=t.y;
+  f.origin.x=MAX(4,MIN(f.origin.x,w.bounds.size.width-f.size.width-4));
+  f.origin.y=MAX(4,MIN(f.origin.y,w.bounds.size.height-f.size.height-4));
+  self.floatBtn.frame=f;CGPoint z=t;z.x=0;z.y=0;[g setTranslation:z inView:w];
+}
+- (void)tapFloat{[self showPanelBy:!self.show];}
+- (CGFloat)sideW{return self.panel.bounds.size.width>=700?200:150;}
+- (void)layout{
+  if(!self.panel) return;
+  CGFloat sw = self.win.bounds.size.width;
+  CGFloat sh = self.win.bounds.size.height;
+  CGFloat pw = MIN(sw * 0.82, 780);
+  CGFloat ph = MIN(sh * 0.78, 500);
+  if(pw < 300) pw = sw - 16;
+  if(ph < 280) ph = sh - 16;
+  CGFloat sideW = [self sideW];
+  self.panel.frame = CGRectMake((sw - pw) / 2, (sh - ph) / 2, pw, ph);
+  self.side.frame = CGRectMake(0, 0, sideW, ph);
+  self.content.frame = CGRectMake(sideW, 0, pw - sideW, ph);
+  self.closeBtn.frame = CGRectMake(pw - 48, 10, 36, 36);
+  self.restoreBtn.frame = CGRectMake(10, ph - 52, sideW - 20, 38);
+  if(self.sideScroll){
+    self.sideScroll.frame = CGRectMake(0, 86, sideW, MAX(0, ph - 86 - 62));
+    self.sideScroll.contentSize = CGSizeMake(sideW, self.menu.count * 44 + 12);
+  }
+  for(UIButton *b in self.sideBtns){
+    b.frame = CGRectMake(10, b.frame.origin.y, sideW - 20, 36);
+  }
+}
+- (void)makePanel{
+  UIView *p=[[UIView alloc]init];
+  p.backgroundColor=C(0x0B0B0D);p.layer.cornerRadius=20;p.layer.masksToBounds=YES;
+  p.layer.borderWidth=1;p.layer.borderColor=C(0x26262A).CGColor;
+  p.layer.shadowColor=UIColor.blackColor.CGColor;p.layer.shadowOpacity=0.45;p.layer.shadowRadius=24;
+  p.hidden=YES;self.panel=p;[self.win addSubview:p];
+  [self makeSide];
+  self.content=[[UIView alloc]init];self.content.backgroundColor=C(0x0B0B0D);[p addSubview:self.content];
+  UIButton *x=[UIButton buttonWithType:UIButtonTypeCustom];
+  x.backgroundColor=C(0x1C1C1F);x.layer.cornerRadius=10;x.layer.masksToBounds=YES;
+  [x setImage:S(@"xmark",15) forState:UIControlStateNormal];x.tintColor=UIColor.whiteColor;
+  [x addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+  self.closeBtn=x;[p addSubview:x];
+  UILabel *st=[[UILabel alloc]init];
+  st.backgroundColor=[C(0x14532D)colorWithAlphaComponent:0.95];st.textColor=UIColor.whiteColor;
+  st.font=[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];st.textAlignment=NSTextAlignmentCenter;
+  st.layer.cornerRadius=12;st.layer.masksToBounds=YES;st.alpha=0;st.userInteractionEnabled=NO;
+  self.status=st;[p addSubview:st];
+  [self layout];
+}
+- (void)makeSide{
+  UIView *s=[[UIView alloc]init];s.backgroundColor=C(0x0B0B0D);self.side=s;[self.panel addSubview:s];
+  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(16,14,150,24)];
+  t.text=@"TIFFANY";t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:18 weight:UIFontWeightBlack];[s addSubview:t];
+  UILabel *v=[[UILabel alloc]initWithFrame:CGRectMake(16,40,150,14)];
+  v.text=@"LOCAL UI • v0.4";v.textColor=C(0x8E8E93);v.font=[UIFont systemFontOfSize:10 weight:UIFontWeightMedium];[s addSubview:v];
+  UIView *dot=[[UIView alloc]initWithFrame:CGRectMake(16,62,8,8)];
+  dot.backgroundColor=C(0x2EE66B);dot.layer.cornerRadius=4;[s addSubview:dot];
+  UILabel *on=[[UILabel alloc]initWithFrame:CGRectMake(30,58,150,16)];
+  on.text=@"Offline preview";on.textColor=C(0x2EE66B);on.font=[UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];[s addSubview:on];
+  UIScrollView *ss=[[UIScrollView alloc]initWithFrame:CGRectMake(0,86,200,300)];
+  ss.showsVerticalScrollIndicator=NO;[s addSubview:ss];self.sideScroll=ss;
+  CGFloat y=6;
+  for(NSInteger i=0;i<(NSInteger)self.menu.count;i++){
+    UIButton *b=[UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame=CGRectMake(10,y,180,36);b.tag=i;b.layer.cornerRadius=9;b.layer.masksToBounds=YES;
+    b.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeft;b.titleEdgeInsets=UIEdgeInsetsMake(0,12,0,0);
+    [b setTitle:self.menu[i] forState:UIControlStateNormal];
+    b.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    [b addTarget:self action:@selector(sideTap:) forControlEvents:UIControlEventTouchUpInside];
+    [ss addSubview:b];[self.sideBtns addObject:b];y+=44;
+  }
+  ss.contentSize=CGSizeMake(200,self.menu.count*44+12);
+  UIButton *r=[UIButton buttonWithType:UIButtonTypeCustom];
+  r.backgroundColor=[C(0x3B1114)colorWithAlphaComponent:0.55];r.layer.cornerRadius=10;
+  r.layer.borderWidth=1.5;r.layer.borderColor=C(0xFF4D4D).CGColor;
+  [r setTitle:@"Restore All" forState:UIControlStateNormal];
+  [r setTitleColor:C(0xFF6B6B) forState:UIControlStateNormal];
+  r.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  [r addTarget:self action:@selector(restoreAll) forControlEvents:UIControlEventTouchUpInside];
+  self.restoreBtn=r;[s addSubview:r];
+  [self sideStyles];
+}
+- (void)sideStyles{
+  for(NSInteger i=0;i<(NSInteger)self.sideBtns.count;i++){
+    UIButton *b=self.sideBtns[i];BOOL sel=(i==self.sec);
+    b.backgroundColor=sel?C(0x3A2F10):[UIColor clearColor];
+    [b setTitleColor:sel?C(0xFFD84D):C(0xE5E5EA) forState:UIControlStateNormal];
+  }
+}
+- (void)sideTap:(UIButton*)b{self.sec=b.tag;self.q=@"";[self sideStyles];[self build];}
+- (void)close{[self showPanelBy:NO];}
+- (void)showPanelBy:(BOOL)show{
+  if(!self.panel){[self makePanel];if(!self.panel)return;}
+  self.show=show;self.panel.hidden=!show;
+  if(show){[self layout];[self build];[self.win bringSubviewToFront:self.panel];[self.win bringSubviewToFront:self.floatBtn];}
+}
+- (void)toast:(NSString*)text{
+  CGFloat pw=self.panel.bounds.size.width,ph=self.panel.bounds.size.height;
+  self.status.text=text;self.status.frame=CGRectMake(pw/2-190,ph-58,380,38);
+  [self.panel bringSubviewToFront:self.status];
+  [UIView animateWithDuration:0.15 animations:^{self.status.alpha=1;}];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2.0*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+    [UIView animateWithDuration:0.25 animations:^{self.status.alpha=0;}];
+  });
+}
+- (NSString*)title{
+  return @[@"Hero Skins",@"Recall Effects",@"Drone View",@"Elimination Effects",@"ESP",@"Aim Assist",@"Settings"][self.sec];
+}
+- (NSString*)heroName{return self.menu[self.sec];}
+- (NSString*)key:(NSString*)skin{return [NSString stringWithFormat:@"TIFFANY_%ld_%@_%@",(long)self.sec,[self heroName],skin];}
+- (void)build{
+  for(UIView *v in [NSArray arrayWithArray:self.content.subviews])[v removeFromSuperview];
+  self.grid=nil;self.gridBox=nil;self.search=nil;self.sub=nil;
+  CGFloat cw=self.content.bounds.size.width,ch=self.content.bounds.size.height;
+  if(cw<=0){cw=self.panel.bounds.size.width-[self sideW];ch=self.panel.bounds.size.height;}
+  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(18,10,cw-80,24)];
+  t.text=[self title];t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+  [self.content addSubview:t];
+  if(self.sec==2){[self buildDroneInContent:self.content width:cw height:ch];return;}
+  if(self.sec==4){[self buildESPInContent:self.content width:cw height:ch];return;}
+  if(self.sec==5){[self buildAimInContent:self.content width:cw height:ch];return;}
+  if(self.sec==6){[self buildSettingsInContent:self.content width:cw height:ch];return;}
+  UIView *box=[[UIView alloc]initWithFrame:CGRectMake(18,42,cw-36,38)];
+  box.backgroundColor=C(0x1C1C1F);box.layer.cornerRadius=19;box.layer.masksToBounds=YES;[self.content addSubview:box];
+  UIImageView *mag=[[UIImageView alloc]initWithImage:S(@"magnifyingglass",14)];
+  mag.tintColor=C(0x98989F);mag.frame=CGRectMake(14,11,16,16);[box addSubview:mag];
+  UITextField *f=[[UITextField alloc]initWithFrame:CGRectMake(38,2,cw-90,32)];
+  f.text=self.q;f.textColor=UIColor.whiteColor;f.font=[UIFont systemFontOfSize:15];f.tintColor=C(0x2EE66B);
+  f.clearButtonMode=UITextFieldViewModeWhileEditing;
+  f.attributedPlaceholder=[[NSAttributedString alloc]initWithString:@"Search hero or skin..." attributes:@{NSForegroundColorAttributeName:C(0x98989F)}];
+  [f addTarget:self action:@selector(searchChanged:) forControlEvents:UIControlEventEditingChanged];
+  [box addSubview:f];self.search=f;
+  CGFloat gridY=108;
+  UILabel *sub=[[UILabel alloc]initWithFrame:CGRectMake(18,gridY-22,cw-36,18)];
+  sub.textColor=C(0xA1A1AA);sub.font=[UIFont systemFontOfSize:12];[self.content addSubview:sub];self.sub=sub;
+  UIScrollView *gs=[[UIScrollView alloc]initWithFrame:CGRectMake(0,gridY,cw,ch-gridY-10)];
+  gs.showsVerticalScrollIndicator=NO;[self.content addSubview:gs];self.grid=gs;
+  self.gridBox=[[UIView alloc]initWithFrame:CGRectMake(0,0,cw,ch)];[gs addSubview:self.gridBox];
+  [self fillGrid];
+}
+- (void)searchChanged:(UITextField*)f{
+  self.q=f.text?:@"";
+  [self fillGrid];
+}
+- (void)fillGrid{
+  if(!self.gridBox)return;
+  [self fillImported];
+}
+- (BOOL)isImportSection{return self.sec==0||self.sec==1||self.sec==3;}
+- (NSString*)importFolder{
+  NSString *name=@{@(0):@"Skins",@(1):@"Recall Effects",@(3):@"Elimination"}[@(self.sec)]?:@"Skins";
+  NSString *base=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+  return [base stringByAppendingPathComponent:[NSString stringWithFormat:@"Tiffany/%@",name]];
+}
+- (NSArray*)importedFiles{
+  NSString *dir=[self importFolder];
+  [[NSFileManager defaultManager]createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSArray *files=[[NSFileManager defaultManager]contentsOfDirectoryAtPath:dir error:nil];
+  return files?[files sortedArrayUsingSelector:@selector(compare:)]:@[];
+}
+- (void)fillImported{
+  for(UIView *v in [NSArray arrayWithArray:self.gridBox.subviews])[v removeFromSuperview];
+  NSMutableArray *list=[NSMutableArray array];
+  for(NSString *f in [self importedFiles])
+    if(!self.q.length||[[f lowercaseString]containsString:[self.q lowercaseString]])[list addObject:f];
+  self.sub.text=[NSString stringWithFormat:@"%@ · %lu added",self.menu[self.sec],(unsigned long)list.count];
+  CGFloat cw=self.gridBox.bounds.size.width;if(cw<=0)cw=self.content.bounds.size.width;if(cw<=0)cw=500;
+  NSInteger cols=cw>=520?3:2;CGFloat pad=12,cardW=(cw-pad*(cols+1))/cols,cardH=176;
+  NSInteger startIndex=0;
+  if(self.sec==0){
+    UIView *pack=[self makePackCardWithWidth:cardW height:cardH];
+    pack.frame=CGRectMake(pad,8,cardW,cardH);
+    [self.gridBox addSubview:pack];
+    startIndex=1;
+  }
+  if(!list.count&&self.sec!=0){
+    UILabel *e=[[UILabel alloc]initWithFrame:CGRectMake(20,54,cw-40,76)];
+    e.numberOfLines=0;e.textAlignment=NSTextAlignmentCenter;e.font=[UIFont systemFontOfSize:14];
+    e.textColor=C(0xA1A1AA);
+    e.text=[NSString stringWithFormat:@"No %@ added yet.\nItems will appear here\nonce added from the server.",self.menu[self.sec]];
+    [self.gridBox addSubview:e];
+    self.gridBox.frame=CGRectMake(0,0,cw,160);self.grid.contentSize=self.gridBox.bounds.size;
+    return;
+  }
+  for(NSInteger i=0;i<(NSInteger)list.count;i++){
+    UIView *card=[self importCard:list[i] w:cardW h:cardH idx:i];
+    NSInteger pos=i+startIndex;
+    card.frame=CGRectMake(pad+(pos%cols)*(cardW+pad),8+(pos/cols)*(cardH+pad),cardW,cardH);
+    [self.gridBox addSubview:card];
+  }
+  NSInteger totalItems=list.count+startIndex;
+  CGFloat total=8+((totalItems+cols-1)/cols)*(cardH+pad)+8;
+  self.gridBox.frame=CGRectMake(0,0,cw,total);self.grid.contentSize=CGSizeMake(cw,total);
+}
+- (UIView*)importCard:(NSString*)file w:(CGFloat)w h:(CGFloat)h idx:(NSInteger)idx{
+  UIView *card=[[UIView alloc]init];
+  card.backgroundColor=C(0x17171A);card.layer.cornerRadius=14;card.layer.masksToBounds=YES;
+  card.layer.borderWidth=1;card.layer.borderColor=C(0x232329).CGColor;
+  CGFloat side=MIN(76,w-24);
+  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake((w-side)/2,10,side,side)];
+  prev.layer.cornerRadius=12;prev.layer.masksToBounds=YES;[card addSubview:prev];
+  NSArray *pal=@[@[@(0x064E3B),@(0x065F46)],@[@(0x7C4A03),@(0xA16207)],@[@(0x6D0F1A),@(0x8F1626)]];
+  NSArray *cols=pal[idx%3];
+  CAGradientLayer *g=[CAGradientLayer layer];g.frame=prev.bounds;
+  g.colors=@[(id)C([cols[0]unsignedIntValue]).CGColor,(id)C([cols[1]unsignedIntValue]).CGColor];
+  g.startPoint=CGPointMake(0,0);g.endPoint=CGPointMake(1,1);[prev.layer addSublayer:g];
+  NSString *path=[[self importFolder]stringByAppendingPathComponent:file];
+  NSString *ext=file.pathExtension.lowercaseString;
+  BOOL isImg=[@[@"png",@"jpg",@"jpeg",@"heic",@"gif"]containsObject:ext];
+  UIImage *photo=isImg?[UIImage imageWithContentsOfFile:path]:nil;
+  if(photo){
+    UIImageView *iv=[[UIImageView alloc]initWithFrame:prev.bounds];
+    iv.image=photo;iv.contentMode=UIViewContentModeScaleAspectFill;iv.clipsToBounds=YES;
+    [prev addSubview:iv];
+  }else{
+    UIImage *im=S([ext isEqualToString:@"zip"]?@"archivebox.fill":@"doc.fill",30);
+    if(im){
+      UIImageView *iv=[[UIImageView alloc]initWithImage:im];
+      iv.tintColor=UIColor.whiteColor;iv.contentMode=UIViewContentModeScaleAspectFit;
+      iv.frame=CGRectMake(prev.bounds.size.width/2-18,prev.bounds.size.height/2-18,36,36);[prev addSubview:iv];
+    }else{
+      UILabel *gl=[[UILabel alloc]initWithFrame:prev.bounds];
+      gl.text=@"✦";gl.textColor=UIColor.whiteColor;gl.textAlignment=NSTextAlignmentCenter;gl.font=[UIFont systemFontOfSize:30];[prev addSubview:gl];
     }
-    gm_tick_main();
-    [self.view setNeedsDisplay];
+  }
+  CGFloat nameY=10+side+8;
+  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY,w-24,19)];
+  nm.text=file;nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  nm.textAlignment=NSTextAlignmentCenter;nm.lineBreakMode=NSLineBreakByTruncatingMiddle;[card addSubview:nm];
+  NSDictionary *attr=[[NSFileManager defaultManager]attributesOfItemAtPath:path error:nil];
+  double kb=attr?[attr[NSFileSize]doubleValue]/1024.0:0;
+  NSString *szStr=kb<1024?[NSString stringWithFormat:@"%.0f KB",kb]:[NSString stringWithFormat:@"%.1f MB",kb/1024.0];
+  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY+20,w-24,15)];
+  sb.textAlignment=NSTextAlignmentCenter;
+  sb.text=[NSString stringWithFormat:@"%@ · %@",ext.length?ext.uppercaseString:@"FILE",szStr];
+  sb.textColor=C(0x98989F);sb.font=[UIFont systemFontOfSize:11];[card addSubview:sb];
+  BOOL applied=[[NSUserDefaults standardUserDefaults]boolForKey:[self key:file]];
+  UIButton *ap=[UIButton buttonWithType:UIButtonTypeCustom];
+  ap.frame=CGRectMake(10,h-42,w-20,32);ap.layer.cornerRadius=10;ap.layer.masksToBounds=YES;ap.tag=idx;
+  [ap setTitle:applied?@"Applied ✓":@"Apply" forState:UIControlStateNormal];
+  ap.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+  ap.backgroundColor=applied?C(0x14532D):C(0x2ECC62);
+  [ap setTitleColor:applied?C(0x2EE66B):C(0x06210F) forState:UIControlStateNormal];
+  [ap addTarget:self action:@selector(applyTap:) forControlEvents:UIControlEventTouchUpInside];
+  objc_setAssociatedObject(ap,@selector(applyTap:),file,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [card addSubview:ap];
+  return card;
+}
+- (void)applyTap:(UIButton*)b{
+  NSString *name=objc_getAssociatedObject(b,@selector(applyTap:));if(!name)return;
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  for(NSString *f in [self importedFiles])[d removeObjectForKey:[self key:f]];
+  [d setBool:YES forKey:[self key:name]];[d synchronize];
+  UIImpactFeedbackGenerator *gen=[[UIImpactFeedbackGenerator alloc]initWithStyle:UIImpactFeedbackStyleLight];
+  [gen prepare];[gen impactOccurred];
+  [self fillGrid];
+  [self toast:[NSString stringWithFormat:@"Applied: %@ — %@ (local preview)",[self heroName],name]];
+}
+- (void)buildDroneInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,340);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  UIView *enRow=[self settingsSwitchRowY:8 width:cw title:@"Enable Drone View" subtitle:@"Zoomed-out camera view" on:[d boolForKey:@"TIFFANY_drone_enable"] action:@selector(droneToggled:)];
+  [sv addSubview:enRow];
+  float zoom=[d objectForKey:@"TIFFANY_drone_zoom"]?[d floatForKey:@"TIFFANY_drone_zoom"]:1.6f;
+  UIView *zRow=[[UIView alloc]initWithFrame:CGRectMake(18,74,cw-36,76)];
+  zRow.backgroundColor=C(0x17171A);zRow.layer.cornerRadius=12;zRow.layer.masksToBounds=YES;[sv addSubview:zRow];
+  UILabel *zt=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  zt.text=@"Camera Distance";zt.textColor=UIColor.whiteColor;zt.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[zRow addSubview:zt];
+  UILabel *zv=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  zv.tag=8804;zv.text=[NSString stringWithFormat:@"%.1fx",zoom];
+  zv.textColor=C(0x2EE66B);zv.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];zv.textAlignment=NSTextAlignmentRight;[zRow addSubview:zv];
+  UISlider *zsl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  zsl.minimumValue=1.0;zsl.maximumValue=3.0;zsl.value=zoom;
+  zsl.minimumTrackTintColor=C(0x2ECC62);zsl.maximumTrackTintColor=C(0x3A3A3F);zsl.thumbTintColor=UIColor.whiteColor;
+  [zsl addTarget:self action:@selector(droneZoomChanged:) forControlEvents:UIControlEventValueChanged];
+  [zRow addSubview:zsl];
+  float fov=[d objectForKey:@"TIFFANY_drone_fov"]?[d floatForKey:@"TIFFANY_drone_fov"]:75;
+  UIView *fRow=[[UIView alloc]initWithFrame:CGRectMake(18,162,cw-36,76)];
+  fRow.backgroundColor=C(0x17171A);fRow.layer.cornerRadius=12;fRow.layer.masksToBounds=YES;[sv addSubview:fRow];
+  UILabel *ft2=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  ft2.text=@"Camera FOV";ft2.textColor=UIColor.whiteColor;ft2.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[fRow addSubview:ft2];
+  UILabel *fv2=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  fv2.tag=8805;fv2.text=[NSString stringWithFormat:@"%ld",(long)lround(fov)];
+  fv2.textColor=C(0x2EE66B);fv2.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];fv2.textAlignment=NSTextAlignmentRight;[fRow addSubview:fv2];
+  UISlider *fsl2=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  fsl2.minimumValue=60;fsl2.maximumValue=100;fsl2.value=fov;
+  fsl2.minimumTrackTintColor=C(0x2ECC62);fsl2.maximumTrackTintColor=C(0x3A3A3F);fsl2.thumbTintColor=UIColor.whiteColor;
+  [fsl2 addTarget:self action:@selector(droneFovChanged:) forControlEvents:UIControlEventValueChanged];
+  [fRow addSubview:fsl2];
+  UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(18,250,cw-36,36)];
+  note.numberOfLines=2;note.text=@"Drone distance is stored locally as a preference on this device.";
+  note.textColor=C(0x98989F);note.font=[UIFont systemFontOfSize:11];[sv addSubview:note];
+}
+- (void)droneToggled:(UISwitch*)sw{
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:@"TIFFANY_drone_enable"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)droneZoomChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_drone_zoom"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8804];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%.1fx",sl.value];
+}
+- (void)droneFovChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_drone_fov"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8805];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%ld",(long)lround(sl.value)];
+}
+- (void)buildESPInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,440);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  NSArray *titles=@[@"Enable ESP",@"Box ESP",@"Name ESP",@"Health Bar",@"Distance",@"Snaplines"];
+  NSArray *subs=@[@"Master ESP switch",@"Draw box around heroes",@"Show hero names",@"Show HP bar above heroes",@"Show distance in meters",@"Draw lines from screen edge"];
+  NSArray *keys=@[@"TIFFANY_esp_enable",@"TIFFANY_esp_box",@"TIFFANY_esp_name",@"TIFFANY_esp_health",@"TIFFANY_esp_distance",@"TIFFANY_esp_lines"];
+  for(NSInteger i=0;i<(NSInteger)titles.count;i++){
+    BOOL on=[d objectForKey:keys[i]]==nil?(i!=0):[d boolForKey:keys[i]];
+    UIView *row=[self settingsSwitchRowY:8+i*66 width:cw title:titles[i] subtitle:subs[i] on:on action:@selector(espToggled:)];
+    for(UIView *v in row.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=i;
+    [sv addSubview:row];
+  }
+  UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(18,410,cw-36,20)];
+  note.text=@"Local toggles — saved on this device.";
+  note.textColor=C(0x98989F);note.font=[UIFont systemFontOfSize:11];[sv addSubview:note];
+}
+- (void)espToggled:(UISwitch*)sw{
+  NSArray *keys=@[@"TIFFANY_esp_enable",@"TIFFANY_esp_box",@"TIFFANY_esp_name",@"TIFFANY_esp_health",@"TIFFANY_esp_distance",@"TIFFANY_esp_lines"];
+  if(sw.tag<0||sw.tag>=(NSInteger)keys.count)return;
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:keys[sw.tag]];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)buildAimInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,470);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  UIView *masterRow=[self settingsSwitchRowY:8 width:cw title:@"Enable Aim Assist" subtitle:@"Master aim assist switch" on:[d boolForKey:@"TIFFANY_aim_enable"] action:@selector(aimToggled:)];
+  for(UIView *v in masterRow.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=0;
+  [sv addSubview:masterRow];
+  float fov=[d objectForKey:@"TIFFANY_aim_fov"]?[d floatForKey:@"TIFFANY_aim_fov"]:120;
+  UIView *fovRow=[[UIView alloc]initWithFrame:CGRectMake(18,74,cw-36,76)];
+  fovRow.backgroundColor=C(0x17171A);fovRow.layer.cornerRadius=12;fovRow.layer.masksToBounds=YES;[sv addSubview:fovRow];
+  UILabel *ft=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  ft.text=@"Aim FOV";ft.textColor=UIColor.whiteColor;ft.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[fovRow addSubview:ft];
+  UILabel *fv=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  fv.tag=8802;fv.text=[NSString stringWithFormat:@"%ld",(long)lround(fov)];
+  fv.textColor=C(0x2EE66B);fv.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];fv.textAlignment=NSTextAlignmentRight;[fovRow addSubview:fv];
+  UISlider *fsl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  fsl.minimumValue=50;fsl.maximumValue=300;fsl.value=fov;
+  fsl.minimumTrackTintColor=C(0x2ECC62);fsl.maximumTrackTintColor=C(0x3A3A3F);fsl.thumbTintColor=UIColor.whiteColor;
+  [fsl addTarget:self action:@selector(aimFovChanged:) forControlEvents:UIControlEventValueChanged];
+  [fovRow addSubview:fsl];
+  float smooth=[d objectForKey:@"TIFFANY_aim_smooth"]?[d floatForKey:@"TIFFANY_aim_smooth"]:8;
+  UIView *smRow=[[UIView alloc]initWithFrame:CGRectMake(18,162,cw-36,76)];
+  smRow.backgroundColor=C(0x17171A);smRow.layer.cornerRadius=12;smRow.layer.masksToBounds=YES;[sv addSubview:smRow];
+  UILabel *st=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  st.text=@"Smoothness";st.textColor=UIColor.whiteColor;st.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[smRow addSubview:st];
+  UILabel *svv=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  svv.tag=8803;svv.text=[NSString stringWithFormat:@"%ld",(long)lround(smooth)];
+  svv.textColor=C(0x2EE66B);svv.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];svv.textAlignment=NSTextAlignmentRight;[smRow addSubview:svv];
+  UISlider *ssl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  ssl.minimumValue=1;ssl.maximumValue=20;ssl.value=smooth;
+  ssl.minimumTrackTintColor=C(0x2ECC62);ssl.maximumTrackTintColor=C(0x3A3A3F);ssl.thumbTintColor=UIColor.whiteColor;
+  [ssl addTarget:self action:@selector(aimSmoothChanged:) forControlEvents:UIControlEventValueChanged];
+  [smRow addSubview:ssl];
+  UIView *partRow=[[UIView alloc]initWithFrame:CGRectMake(18,250,cw-36,66)];
+  partRow.backgroundColor=C(0x17171A);partRow.layer.cornerRadius=12;partRow.layer.masksToBounds=YES;[sv addSubview:partRow];
+  UILabel *pt=[[UILabel alloc]initWithFrame:CGRectMake(14,6,cw-64,18)];
+  pt.text=@"Target Part";pt.textColor=UIColor.whiteColor;pt.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[partRow addSubview:pt];
+  UISegmentedControl *seg=[[UISegmentedControl alloc]initWithItems:@[@"Head",@"Body",@"Feet"]];
+  seg.frame=CGRectMake(14,28,cw-64,32);
+  seg.tintColor=C(0x2ECC62);
+  seg.selectedSegmentIndex=[d objectForKey:@"TIFFANY_aim_part"]?[d integerForKey:@"TIFFANY_aim_part"]:0;
+  [seg addTarget:self action:@selector(aimPartChanged:) forControlEvents:UIControlEventValueChanged];
+  [partRow addSubview:seg];
+  BOOL vis=[d objectForKey:@"TIFFANY_aim_visible"]==nil?YES:[d boolForKey:@"TIFFANY_aim_visible"];
+  UIView *visRow=[self settingsSwitchRowY:328 width:cw title:@"Visible Check" subtitle:@"Only lock visible heroes" on:vis action:@selector(aimToggled:)];
+  for(UIView *v in visRow.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=1;
+  [sv addSubview:visRow];
+  UIView *fireRow=[self settingsSwitchRowY:394 width:cw title:@"Fire Button Only" subtitle:@"Aim only while holding fire button" on:[d boolForKey:@"TIFFANY_aim_fire"] action:@selector(aimToggled:)];
+  for(UIView *v in fireRow.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=2;
+  [sv addSubview:fireRow];
+}
+- (void)aimToggled:(UISwitch*)sw{
+  NSArray *keys=@[@"TIFFANY_aim_enable",@"TIFFANY_aim_visible",@"TIFFANY_aim_fire"];
+  if(sw.tag<0||sw.tag>=(NSInteger)keys.count)return;
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:keys[sw.tag]];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)aimFovChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_aim_fov"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8802];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%ld",(long)lround(sl.value)];
+}
+- (void)aimSmoothChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_aim_smooth"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8803];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%ld",(long)lround(sl.value)];
+}
+- (void)aimPartChanged:(UISegmentedControl*)sc{
+  [[NSUserDefaults standardUserDefaults]setInteger:sc.selectedSegmentIndex forKey:@"TIFFANY_aim_part"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (UIView*)settingsSwitchRowY:(CGFloat)y width:(CGFloat)cw title:(NSString*)title subtitle:(NSString*)subtitle on:(BOOL)on action:(SEL)sel{
+  UIView *row=[[UIView alloc]initWithFrame:CGRectMake(18,y,cw-36,58)];
+  row.backgroundColor=C(0x17171A);row.layer.cornerRadius=12;row.layer.masksToBounds=YES;
+  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-110,20)];
+  t.text=title;t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[row addSubview:t];
+  UILabel *s=[[UILabel alloc]initWithFrame:CGRectMake(14,30,cw-110,16)];
+  s.text=subtitle;s.textColor=C(0x98989F);s.font=[UIFont systemFontOfSize:11];[row addSubview:s];
+  UISwitch *sw=[[UISwitch alloc]initWithFrame:CGRectMake(cw-36-65,14,51,31)];
+  sw.on=on;sw.onTintColor=C(0x2ECC62);
+  [sw addTarget:self action:sel forControlEvents:UIControlEventValueChanged];
+  [row addSubview:sw];
+  return row;
+}
+- (void)buildSettingsInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,470);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  [sv addSubview:[self settingsSwitchRowY:8 width:cw title:@"Streamer Mode" subtitle:@"ON = icon hidden · 3-finger double-tap shows icon" on:[d boolForKey:@"TIFFANY_streamer"] action:@selector(streamerToggled:)]];
+  BOOL haptics=[d objectForKey:@"TIFFANY_haptics"]==nil?YES:[d boolForKey:@"TIFFANY_haptics"];
+  [sv addSubview:[self settingsSwitchRowY:74 width:cw title:@"Haptic on Apply" subtitle:@"Light tap when an item is applied" on:haptics action:@selector(hapticsToggled:)]];
+  float opacity=[d objectForKey:@"TIFFANY_panel_opacity"]?[d floatForKey:@"TIFFANY_panel_opacity"]:1.0f;
+  if(self.panel)self.panel.alpha=opacity;
+  UIView *opRow=[[UIView alloc]initWithFrame:CGRectMake(18,140,cw-36,76)];
+  opRow.backgroundColor=C(0x17171A);opRow.layer.cornerRadius=12;opRow.layer.masksToBounds=YES;[sv addSubview:opRow];
+  UILabel *ot=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  ot.text=@"Panel Opacity";ot.textColor=UIColor.whiteColor;ot.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[opRow addSubview:ot];
+  UILabel *ov=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  ov.tag=8801;ov.text=[NSString stringWithFormat:@"%ld%%",(long)lround(opacity*100)];
+  ov.textColor=C(0x2EE66B);ov.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];ov.textAlignment=NSTextAlignmentRight;[opRow addSubview:ov];
+  UISlider *osl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  osl.minimumValue=0.8;osl.maximumValue=1.0;osl.value=opacity;
+  osl.minimumTrackTintColor=C(0x2ECC62);osl.maximumTrackTintColor=C(0x3A3A3F);osl.thumbTintColor=UIColor.whiteColor;
+  [osl addTarget:self action:@selector(opacityChanged:) forControlEvents:UIControlEventValueChanged];
+  [opRow addSubview:osl];
+  UILabel *lh=[[UILabel alloc]initWithFrame:CGRectMake(18,232,cw-36,16)];
+  lh.text=@"LICENSE KEY";lh.textColor=C(0x98989F);lh.font=[UIFont systemFontOfSize:12 weight:UIFontWeightBold];[sv addSubview:lh];
+  NSString *saved=[d stringForKey:@"TIFFANY_license_key"];
+  UITextField *lf=[[UITextField alloc]initWithFrame:CGRectMake(18,252,cw-36,44)];
+  lf.backgroundColor=C(0x17171A);lf.layer.cornerRadius=10;lf.layer.masksToBounds=YES;
+  lf.layer.borderWidth=1;lf.layer.borderColor=C(0x2EE66B).CGColor;
+  lf.textColor=UIColor.whiteColor;lf.font=[UIFont systemFontOfSize:15];lf.tintColor=C(0x2EE66B);
+  lf.autocapitalizationType=UITextAutocapitalizationTypeNone;lf.autocorrectionType=UITextAutocorrectionTypeNo;
+  lf.clearButtonMode=UITextFieldViewModeWhileEditing;
+  lf.attributedPlaceholder=[[NSAttributedString alloc]initWithString:@"Enter license key (8+ characters)" attributes:@{NSForegroundColorAttributeName:C(0x98989F)}];
+  UIView *pad=[[UIView alloc]initWithFrame:CGRectMake(0,0,12,44)];lf.leftView=pad;lf.leftViewMode=UITextFieldViewModeAlways;
+  if(saved){lf.text=saved;lf.secureTextEntry=YES;}
+  self.licenseField=lf;[sv addSubview:lf];
+  UIButton *act=[UIButton buttonWithType:UIButtonTypeCustom];
+  act.frame=CGRectMake(18,306,cw-36,40);act.layer.cornerRadius=10;act.layer.masksToBounds=YES;
+  act.backgroundColor=C(0x2ECC62);
+  [act setTitle:saved?@"Activated ✓":@"Activate Key" forState:UIControlStateNormal];
+  [act setTitleColor:C(0x06210F) forState:UIControlStateNormal];
+  act.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+  [act addTarget:self action:@selector(activateLicenseTapped:) forControlEvents:UIControlEventTouchUpInside];
+  [sv addSubview:act];
+  UILabel *lst=[[UILabel alloc]initWithFrame:CGRectMake(18,352,cw-36,18)];
+  lst.font=[UIFont systemFontOfSize:12];
+  if(saved){lst.text=@"Key saved on this device";lst.textColor=C(0x2EE66B);}
+  self.licenseStatus=lst;[sv addSubview:lst];
+  UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(18,378,cw-36,44)];
+  note.numberOfLines=2;note.font=[UIFont systemFontOfSize:11];note.textColor=C(0x98989F);
+  note.text=@"Local check only. Streamer Mode hides the floating icon — double-tap with 3 fingers to bring it back.";
+  [sv addSubview:note];
+}
+- (void)streamerToggled:(UISwitch*)sw{
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:@"TIFFANY_streamer"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  self.floatBtn.hidden=sw.on;
+  [self toast:sw.on?@"Streamer Mode ON — icon hidden":@"Streamer Mode OFF — icon shown"];
+}
+- (void)hapticsToggled:(UISwitch*)sw{
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:@"TIFFANY_haptics"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)opacityChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_panel_opacity"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  if(self.panel)self.panel.alpha=sl.value;
+  UILabel *ov=(UILabel*)[sl.superview viewWithTag:8801];
+  if([ov isKindOfClass:[UILabel class]])ov.text=[NSString stringWithFormat:@"%ld%%",(long)lround(sl.value*100)];
+}
+- (void)activateLicenseTapped:(UIButton*)btn{
+  NSString *k=[(self.licenseField.text?:@"")stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if(k.length>=8){
+    [[NSUserDefaults standardUserDefaults]setObject:k forKey:@"TIFFANY_license_key"];
+    [[NSUserDefaults standardUserDefaults]synchronize];
+    self.licenseField.secureTextEntry=YES;
+    [btn setTitle:@"Activated ✓" forState:UIControlStateNormal];
+    self.licenseStatus.text=@"License activated ✓ (local)";
+    self.licenseStatus.textColor=C(0x2EE66B);
+  }else{
+    self.licenseStatus.text=@"Invalid key — enter at least 8 characters.";
+    self.licenseStatus.textColor=C(0xFF6B6B);
+  }
+}
+- (UIView*)makePackCardWithWidth:(CGFloat)w height:(CGFloat)h{
+  UIView *card=[[UIView alloc]init];
+  card.backgroundColor=C(0x17171A);card.layer.cornerRadius=14;card.layer.masksToBounds=YES;
+  card.layer.borderWidth=1;card.layer.borderColor=C(0x232329).CGColor;
+  CGFloat side=MIN(76,w-24);
+  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake((w-side)/2,10,side,side)];
+  prev.layer.cornerRadius=12;prev.layer.masksToBounds=YES;[card addSubview:prev];
+  CAGradientLayer *g=[CAGradientLayer layer];g.frame=prev.bounds;
+  g.colors=@[(id)C(0x064E3B).CGColor,(id)C(0x065F46).CGColor];
+  g.startPoint=CGPointMake(0,0);g.endPoint=CGPointMake(1,1);[prev.layer addSublayer:g];
+  UIImage *im=S(@"sparkles",30);
+  if(im){
+    UIImageView *iv=[[UIImageView alloc]initWithImage:im];
+    iv.tintColor=UIColor.whiteColor;iv.contentMode=UIViewContentModeScaleAspectFit;
+    iv.frame=CGRectMake(prev.bounds.size.width/2-18,prev.bounds.size.height/2-18,36,36);[prev addSubview:iv];
+  }
+  CGFloat nameY=10+side+8;
+  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY,w-24,19)];
+  nm.text=@"Alucard — Star Wars";nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  nm.textAlignment=NSTextAlignmentCenter;nm.lineBreakMode=NSLineBreakByTruncatingMiddle;[card addSubview:nm];
+  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY+20,w-24,15)];
+  sb.textAlignment=NSTextAlignmentCenter;
+  sb.text=@"by Toji · ZIP pack";sb.textColor=C(0x98989F);sb.font=[UIFont systemFontOfSize:11];[card addSubview:sb];
+  BOOL applied=[[NSUserDefaults standardUserDefaults]boolForKey:[self key:@"Alucard Star Wars"]];
+  CGFloat btnW=(w-24)/2;
+  UIButton *ap=[UIButton buttonWithType:UIButtonTypeCustom];
+  ap.frame=CGRectMake(10,h-42,btnW,32);ap.layer.cornerRadius=10;ap.layer.masksToBounds=YES;
+  [ap setTitle:applied?@"Applied ✓":@"Apply" forState:UIControlStateNormal];
+  ap.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+  ap.backgroundColor=applied?C(0x14532D):C(0x2ECC62);
+  [ap setTitleColor:applied?C(0x2EE66B):C(0x06210F) forState:UIControlStateNormal];
+  [ap addTarget:self action:@selector(packApplyTapped:) forControlEvents:UIControlEventTouchUpInside];
+  [card addSubview:ap];
+  UIButton *rs=[UIButton buttonWithType:UIButtonTypeCustom];
+  rs.frame=CGRectMake(14+btnW,h-42,btnW,32);rs.layer.cornerRadius=10;rs.layer.masksToBounds=YES;
+  rs.backgroundColor=C(0x1C1C1F);
+  rs.layer.borderWidth=1.5;rs.layer.borderColor=C(0xFF4D4D).CGColor;
+  [rs setTitle:@"Restore" forState:UIControlStateNormal];
+  [rs setTitleColor:C(0xFF6B6B) forState:UIControlStateNormal];
+  rs.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  [rs addTarget:self action:@selector(packRestoreTapped:) forControlEvents:UIControlEventTouchUpInside];
+  [card addSubview:rs];
+  return card;
+}
+- (void)packApplyTapped:(UIButton*)btn{
+  (void)btn;
+  [self downloadAndApplyPack];
+}
+- (void)packRestoreTapped:(UIButton*)btn{
+  (void)btn;
+  [[NSUserDefaults standardUserDefaults]removeObjectForKey:[self key:@"Alucard Star Wars"]];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  [self toast:@"Restoring original skin..."];
+  [self restorePackFiles];
+  [self fillGrid];
+}
+- (NSString*)packRelativePath:(NSString*)name{
+  NSArray *comps=[name pathComponents];
+  NSUInteger start=0;
+  for(NSUInteger i=0;i<comps.count;i++){
+    if([comps[i] isEqualToString:@"ios"]){start=i+1;break;}
+  }
+  if(start==0&&comps.count>1)start=1;
+  if(start>=comps.count)return nil;
+  NSArray *rel=[comps subarrayWithRange:NSMakeRange(start,comps.count-start)];
+  for(NSString *c in rel)if([c isEqualToString:@".."])return nil;
+  return [NSString pathWithComponents:rel];
+}
+- (BOOL)extractPackAtPath:(NSString*)zipPath toFolder:(NSString*)destDir error:(NSString**)outErr{
+  NSData *zip=[NSData dataWithContentsOfFile:zipPath];
+  if(!zip){if(outErr)*outErr=@"Pack file not found";return NO;}
+  const uint8_t *bytes=(const uint8_t*)zip.bytes;
+  NSUInteger len=zip.length;
+  if(len<22){if(outErr)*outErr=@"Invalid zip file";return NO;}
+  NSInteger eocd=-1;
+  NSUInteger scanStart=len>66000?len-66000:0;
+  for(NSInteger i=(NSInteger)len-22;i>=(NSInteger)scanStart;i--){
+    if(bytes[i]==0x50&&bytes[i+1]==0x4b&&bytes[i+2]==0x05&&bytes[i+3]==0x06){eocd=i;break;}
+  }
+  if(eocd<0){if(outErr)*outErr=@"Invalid zip file mila — download check karo";return NO;}
+  uint16_t total=(uint16_t)(bytes[eocd+10]|(bytes[eocd+11]<<8));
+  uint32_t cdOffset=(uint32_t)(bytes[eocd+16]|(bytes[eocd+17]<<8)|(bytes[eocd+18]<<16)|((uint32_t)bytes[eocd+19]<<24));
+  NSUInteger p=cdOffset;
+  NSFileManager *fm=[NSFileManager defaultManager];
+  [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+  for(uint32_t n=0;n<total;n++){
+    if(p+46>len)break;
+    if(!(bytes[p]==0x50&&bytes[p+1]==0x4b&&bytes[p+2]==0x01&&bytes[p+3]==0x02))break;
+    uint16_t method=(uint16_t)(bytes[p+10]|(bytes[p+11]<<8));
+    uint32_t compSize=(uint32_t)(bytes[p+20]|(bytes[p+21]<<8)|(bytes[p+22]<<16)|((uint32_t)bytes[p+23]<<24));
+    uint32_t uncompSize=(uint32_t)(bytes[p+24]|(bytes[p+25]<<8)|(bytes[p+26]<<16)|((uint32_t)bytes[p+27]<<24));
+    uint16_t nameLen=(uint16_t)(bytes[p+28]|(bytes[p+29]<<8));
+    uint16_t extraLen=(uint16_t)(bytes[p+30]|(bytes[p+31]<<8));
+    uint16_t commentLen=(uint16_t)(bytes[p+32]|(bytes[p+33]<<8));
+    uint32_t localOff=(uint32_t)(bytes[p+42]|(bytes[p+43]<<8)|(bytes[p+44]<<16)|((uint32_t)bytes[p+45]<<24));
+    NSString *name=[[NSString alloc]initWithBytes:bytes+p+46 length:nameLen encoding:NSUTF8StringEncoding];
+    p+=46+nameLen+extraLen+commentLen;
+    if(!name||[name hasSuffix:@"/"])continue;
+    NSString *rel=[self packRelativePath:name];
+    if(!rel)continue;
+    if(localOff+30>len)continue;
+    const uint8_t *lp=bytes+localOff;
+    if(!(lp[0]==0x50&&lp[1]==0x4b&&lp[2]==0x03&&lp[3]==0x04))continue;
+    uint16_t lNameLen=(uint16_t)(lp[26]|(lp[27]<<8));
+    uint16_t lExtraLen=(uint16_t)(lp[28]|(lp[29]<<8));
+    const uint8_t *data=lp+30+lNameLen+lExtraLen;
+    NSData *fileData=nil;
+    if(method==0){
+      fileData=[NSData dataWithBytes:data length:compSize];
+    }else if(method==8){
+      NSMutableData *out=[NSMutableData dataWithLength:uncompSize];
+      z_stream strm;memset(&strm,0,sizeof(strm));
+      if(inflateInit2(&strm,-MAX_WBITS)!=Z_OK)continue;
+      strm.next_in=(Bytef*)data;strm.avail_in=(uInt)compSize;
+      strm.next_out=(Bytef*)out.mutableBytes;strm.avail_out=(uInt)uncompSize;
+      int r=inflate(&strm,Z_FINISH);
+      NSUInteger produced=(NSUInteger)strm.total_out;
+      inflateEnd(&strm);
+      if(r!=Z_STREAM_END&&r!=Z_OK){if(outErr)*outErr=@"Extract failed";return NO;}
+      [out setLength:produced];
+      fileData=out;
+    }else{
+      continue;
+    }
+    NSString *dest=[destDir stringByAppendingPathComponent:rel];
+    [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+    [fileData writeToFile:dest atomically:YES];
+  }
+  return YES;
+}
+- (NSString*)findGameAssetsRoot{
+  NSFileManager *fm=[NSFileManager defaultManager];
+  NSArray *bases=@[
+    [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject],
+    [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,NSUserDomainMask,YES)firstObject],
+    [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,NSUserDomainMask,YES)firstObject],
+    [NSBundle mainBundle].bundlePath,
+  ];
+  NSArray *probes=@[@"Art/ios/h/hero_alucard_skin.unity3d",@"ios/Art/ios/h/hero_alucard_skin.unity3d"];
+  for(NSString *base in bases){
+    if(!base)continue;
+    for(NSString *probe in probes){
+      NSString *probePath=[base stringByAppendingPathComponent:probe];
+      if([fm fileExistsAtPath:probePath]){
+        NSString *root=[[[probePath stringByDeletingLastPathComponent]stringByDeletingLastPathComponent]stringByDeletingLastPathComponent];
+        root=[root stringByDeletingLastPathComponent];
+        if([root rangeOfString:@"TiffanyPacks"].location==NSNotFound)return root;
+      }
+    }
+    NSUInteger baseDepth=[base componentsSeparatedByString:@"/"].count;
+    NSMutableArray *queue=[NSMutableArray arrayWithObject:base];
+    for(NSUInteger qi=0;qi<queue.count&&qi<20000;qi++){
+      NSString *dir=queue[qi];
+      NSArray *items=[fm contentsOfDirectoryAtPath:dir error:nil];
+      for(NSString *item in items){
+        if([item isEqualToString:@"TiffanyPacks"]||[item isEqualToString:@"TiffanyBackup"]||[item isEqualToString:@"Tiffany"])continue;
+        NSString *full=[dir stringByAppendingPathComponent:item];
+        BOOL isDir=NO;
+        if(![fm fileExistsAtPath:full isDirectory:&isDir]||!isDir)continue;
+        if([item isEqualToString:@"Art"]){
+          NSString *iosDir=[full stringByAppendingPathComponent:@"ios"];
+          BOOL iosIsDir=NO;
+          if([fm fileExistsAtPath:iosDir isDirectory:&iosIsDir]&&iosIsDir){
+            NSString *root=[full stringByDeletingLastPathComponent];
+            if([root rangeOfString:@"TiffanyPacks"].location==NSNotFound)return root;
+          }
+        }
+        if([full componentsSeparatedByString:@"/"].count<baseDepth+6)[queue addObject:full];
+      }
+    }
+  }
+  return nil;
+}
+- (NSInteger)replacePackFilesFromDir:(NSString*)packDir gameRoot:(NSString*)root{
+  NSFileManager *fm=[NSFileManager defaultManager];
+  NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+  NSString *backupBase=[docs stringByAppendingPathComponent:@"TiffanyBackup"];
+  NSDirectoryEnumerator *en=[fm enumeratorAtPath:packDir];
+  NSInteger replaced=0;
+  NSString *rel;
+  while((rel=[en nextObject])){
+    NSString *src=[packDir stringByAppendingPathComponent:rel];
+    BOOL isDir=NO;
+    if(![fm fileExistsAtPath:src isDirectory:&isDir]||isDir)continue;
+    NSString *dest=[root stringByAppendingPathComponent:rel];
+    if([fm fileExistsAtPath:dest]){
+      NSString *bak=[backupBase stringByAppendingPathComponent:rel];
+      [fm createDirectoryAtPath:[bak stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+      if([fm fileExistsAtPath:bak])[fm removeItemAtPath:bak error:nil];
+      [fm copyItemAtPath:dest toPath:bak error:nil];
+    }
+    [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+    if([fm copyItemAtPath:src toPath:dest error:nil])replaced++;
+  }
+  return replaced;
+}
+- (void)restorePackFiles{
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+    NSFileManager *fm=[NSFileManager defaultManager];
+    NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+    NSString *backupBase=[docs stringByAppendingPathComponent:@"TiffanyBackup"];
+    if(![fm fileExistsAtPath:backupBase]){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Backup nahi mila — pehle Apply karo"]; });
+      return;
+    }
+    NSString *root=[self findGameAssetsRoot];
+    if(!root||[root rangeOfString:@"TiffanyPacks"].location!=NSNotFound){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Game assets folder nahi mila"]; });
+      return;
+    }
+    NSDirectoryEnumerator *en=[fm enumeratorAtPath:backupBase];
+    NSString *rel;
+    while((rel=[en nextObject])){
+      NSString *src=[backupBase stringByAppendingPathComponent:rel];
+      BOOL isDir=NO;
+      if(![fm fileExistsAtPath:src isDirectory:&isDir]||isDir)continue;
+      NSString *dest=[root stringByAppendingPathComponent:rel];
+      [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+      if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+      [fm copyItemAtPath:src toPath:dest error:nil];
+    }
+    [fm removeItemAtPath:backupBase error:nil];
+    dispatch_async(dispatch_get_main_queue(),^{
+      [self fillGrid];
+      [self toast:@"Skin pack restored ✓"];
+    });
+  });
+}
+- (void)applyExtractedPack:(NSString*)extractDir{
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+    NSString *root=[self findGameAssetsRoot];
+    if(!root||[root rangeOfString:@"TiffanyPacks"].location!=NSNotFound){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Game assets folder nahi mila"]; });
+      return;
+    }
+    NSInteger replaced=[self replacePackFilesFromDir:extractDir gameRoot:root];
+    if(replaced<=0){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Apply failed — 0 files replaced (game folder locked?)"]; });
+      return;
+    }
+    [[NSUserDefaults standardUserDefaults]setBool:YES forKey:[self key:@"Alucard Star Wars"]];
+    [[NSUserDefaults standardUserDefaults]synchronize];
+    dispatch_async(dispatch_get_main_queue(),^{
+      [self fillGrid];
+      [self toast:[NSString stringWithFormat:@"Skin applied ✓ (%ld files replaced)",(long)replaced]];
+    });
+  });
+}
+- (void)downloadAndApplyPack{
+  NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+  NSString *packsDir=[docs stringByAppendingPathComponent:@"TiffanyPacks"];
+  [[NSFileManager defaultManager]createDirectoryAtPath:packsDir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString *zipPath=[packsDir stringByAppendingPathComponent:@"alucard.zip"];
+  NSString *extractDir=[packsDir stringByAppendingPathComponent:@"AlucardStarWars"];
+  NSString *marker=[extractDir stringByAppendingPathComponent:@"Art/ios/h/hero_alucard_skin.unity3d"];
+  if([[NSFileManager defaultManager]fileExistsAtPath:marker]){
+    [self toast:@"Applying skin pack..."];
+    [self applyExtractedPack:extractDir];
+    return;
+  }
+  [self toast:@"Downloading skin pack from GitHub..."];
+  NSURL *url=[NSURL URLWithString:kTiffanyPackURL];
+  NSURLSessionDownloadTask *task=[[NSURLSession sharedSession]downloadTaskWithURL:url completionHandler:^(NSURL *location,NSURLResponse *response,NSError *error){
+    if([response isKindOfClass:[NSHTTPURLResponse class]]){
+      NSInteger sc=((NSHTTPURLResponse*)response).statusCode;
+      if(sc!=200){
+        dispatch_async(dispatch_get_main_queue(),^{ [self toast:[NSString stringWithFormat:@"Download failed (HTTP %ld) — GitHub par zip check karo",(long)sc]]; });
+        return;
+      }
+    }
+    if(error||!location){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Download failed — internet ya GitHub URL check karo"]; });
+      return;
+    }
+    NSFileManager *fm=[NSFileManager defaultManager];
+    if([fm fileExistsAtPath:zipPath])[fm removeItemAtPath:zipPath error:nil];
+    BOOL ok=[fm copyItemAtURL:location toURL:[NSURL fileURLWithPath:zipPath] error:nil];
+    if(!ok){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Pack save failed"]; });
+      return;
+    }
+    NSData *head=[NSData dataWithContentsOfFile:zipPath options:NSDataReadingMappedIfSafe error:nil];
+    const uint8_t *hb=(const uint8_t*)head.bytes;
+    if(!head||head.length<4||hb[0]!=0x50||hb[1]!=0x4b){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"GitHub se zip nahi mila — Skins/Alucard_Star_Wars.zip upload check karo"]; });
+      return;
+    }
+    dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Extracting skin pack..."]; });
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+      [[NSFileManager defaultManager]removeItemAtPath:extractDir error:nil];
+      NSString *errDesc=nil;
+      BOOL ex=[self extractPackAtPath:zipPath toFolder:extractDir error:&errDesc];
+      if(!ex){
+        dispatch_async(dispatch_get_main_queue(),^{ [self toast:errDesc?:@"Extract failed"]; });
+        return;
+      }
+      [self applyExtractedPack:extractDir];
+    });
+  }];
+  [task resume];
+}
+- (void)restoreAll{
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  for(NSString *k in [d dictionaryRepresentation].allKeys)if([k hasPrefix:@"TIFFANY_"])[d removeObjectForKey:k];
+  [d synchronize];self.panel.alpha=1;
+  [self restorePackFiles];
+  [self fillGrid];[self toast:@"Restored all previews"];
 }
 @end
 
 __attribute__((constructor))
-static void GLayerBoot(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [[GLayer shared] start];
-        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer* t) {
-            [[GLayer shared] start];
-        }];
-    });
+static void TiffanyInit(void){
+  NSLog(@"[TIFFANY] Dylib loaded — LOCAL UI v0.4");
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+    [[Tiff shared] install];
+  });
 }
