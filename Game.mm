@@ -49,11 +49,12 @@ typedef IL2Obj* (*f_tobj)(IL2Type*);
 typedef IL2Method* (*f_meth)(IL2Class*, const char*, int);
 typedef IL2Obj* (*f_invoke)(const IL2Method*, void*, void**, IL2Obj**);
 typedef IL2Domain* (*f_attach)(IL2Domain*);
+typedef IL2Class* (*f_parent)(IL2Class*);
 
 static f_dom P_dom; static f_asm P_asm; static f_img P_img; static f_imgname P_imgname;
 static f_cls P_cls; static f_clsname P_clsname; static f_objcls P_objcls;
 static f_field P_field; static f_foff P_foff; static f_ctype P_ctype; static f_tobj P_tobj;
-static f_meth P_meth; static f_invoke P_invoke; static f_attach P_attach;
+static f_meth P_meth; static f_invoke P_invoke; static f_attach P_attach; static f_parent P_parent;
 static IL2Domain* g_domain = nullptr;
 
 #define LD(f, n) f = (decltype(f))dlsym(RTLD_DEFAULT, n)
@@ -73,6 +74,7 @@ static bool il2_load(void) {
     LD(P_meth, "il2cpp_class_get_method_from_name");
     LD(P_invoke, "il2cpp_runtime_invoke");
     LD(P_attach, "il2cpp_thread_attach");
+    LD(P_parent, "il2cpp_class_get_parent");
     if (!P_dom || !P_asm || !P_img || !P_cls || !P_meth || !P_invoke) return false;
     g_domain = P_dom();
     if (g_domain && P_attach) P_attach(g_domain);
@@ -158,6 +160,17 @@ static IL2Obj* type_of(IL2Class* k) {
     IL2Type* t = P_ctype(k);
     return t ? P_tobj(t) : nullptr;
 }
+static bool is_component(IL2Class* k) {
+    if (!k) return false;
+    IL2Class* c = k;
+    int guard = 0;
+    while (c && guard++ < 64) {
+        if (c == K_comp) return true;
+        if (!P_parent) break;
+        c = P_parent(c);
+    }
+    return false;
+}
 static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
     *count = 0;
     if (!typeObj) return nullptr;
@@ -214,6 +227,9 @@ static void set_candidate(int i) {
     g_heroCls = g_cands[i];
     g_heroType = type_of(g_heroCls);
     resolve_fields();
+    g_lastPos.clear();
+    g_moveAccum.clear();
+    g_moveCount = 0;
     g_candSince = CFAbsoluteTimeGetCurrent();
     NSLog(@"[TIFFANY] candidate %d/%zu %s hp=%zu name=%zu",
           i + 1, g_cands.size(), cname(g_heroCls).c_str(), O_hp, O_name);
@@ -323,10 +339,18 @@ static void discover(void) {
         std::string nm = cname(e.first);
         if (e.second < 1 || e.second > 120) continue;
         if (ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") || ci(nm, "skin") ||
-            ci(nm, "manager") || ci(nm, "ui") || ci(nm, "text") ||
+            ci(nm, "manager") || ci(nm, "mgr") || ci(nm, "ui") || ci(nm, "text") ||
             ci(nm, "sprite") || ci(nm, "material") || ci(nm, "shader") || ci(nm, "audio") ||
             ci(nm, "font") || ci(nm, "clip") || ci(nm, "texture") || ci(nm, "mesh") ||
-            ci(nm, "loading") || ci(nm, "camera") || ci(nm, "image")) continue;
+            ci(nm, "loading") || ci(nm, "camera") || ci(nm, "image") ||
+            ci(nm, "particle") || ci(nm, "trail") || ci(nm, "vfx") || ci(nm, "flare") ||
+            ci(nm, "glow") || ci(nm, "bezier") || ci(nm, "util") || ci(nm, "script") ||
+            ci(nm, "profil") || ci(nm, "scan") || ci(nm, "animator") ||
+            ci(nm, "projectile") || ci(nm, "missile") || ci(nm, "bullet") || ci(nm, "skill") ||
+            ci(nm, "summon") || ci(nm, "damage") || ci(nm, "buff") || ci(nm, "aura") ||
+            ci(nm, "marker") || ci(nm, "cursor") || ci(nm, "indicator") || ci(nm, "guide") ||
+            ci(nm, "shadow") || ci(nm, "decal") || ci(nm, "sound") || ci(nm, "voice") ||
+            ci(nm, "joystick") || ci(nm, "arrow") || ci(nm, "ring")) continue;
 
         int sc = 0;
         if (ci(nm, "hero")) sc = 100;
@@ -418,6 +442,10 @@ static float g_camfov = 90;
 static bool g_camok = false;
 static bool g_cmUnits = true;
 static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
+static int g_moveCount = 0;
+static double g_lastMoveTime = 0;
+static std::map<void*, GVec3> g_lastPos;
+static std::map<void*, float> g_moveAccum;
 static int g_scrW = 0, g_scrH = 0;
 static CGFloat g_scale = 2;
 
@@ -544,17 +572,33 @@ static void gm_frame(void) {
     IL2Obj* arr = find_all(g_heroType, &n);
     g_objcount = n;
     if (n > 128) n = 128;
-    g_validCount = 0; g_infrontCount = 0; g_visCount = 0;
+    g_validCount = 0; g_infrontCount = 0; g_visCount = 0; g_moveCount = 0;
     float heroH = g_cmUnits ? 180.f : 1.8f;
+    bool compOk = is_component(g_heroCls);
 
     for (int i = 0; i < n; ++i) {
         IL2Obj* h = il2_at((IL2Array*)arr, i);
         if (!h) continue;
-        IL2Obj* tr = M_getTr ? il2_call(M_getTr, h, nullptr) : nullptr;
+        IL2Obj* tr = (compOk && M_getTr) ? il2_call(M_getTr, h, nullptr) : nullptr;
         if (!tr) continue;
         GVec3 f = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
         if (f.x == 0 && f.y == 0 && f.z == 0) continue;
         g_validCount++;
+
+        // track world movement: real units (heroes/minions) move, static props don't
+        {
+            auto it = g_lastPos.find(h);
+            float mv = 0.f;
+            if (it != g_lastPos.end()) {
+                GVec3 p = it->second;
+                float mdx = f.x - p.x, mdy = f.y - p.y, mdz = f.z - p.z;
+                mv = sqrtf(mdx * mdx + mdy * mdy + mdz * mdz);
+            }
+            g_lastPos[h] = f;
+            float tel = g_cmUnits ? 5000.f : 50.f;   // ignore teleport / respawn jumps
+            if (mv > 0.0001f && mv < tel) g_moveAccum[h] += mv;
+            if (g_moveAccum[h] > (g_cmUnits ? 30.f : 0.3f)) g_moveCount++;
+        }
 
         GHero g;
         g.feet = f;
@@ -581,13 +625,15 @@ static void gm_frame(void) {
         out.push_back(g);
     }
 
-    // lock once a class yields convincing on-screen boxes
-    if (!g_locked && ((g_visCount >= 2) || (g_visCount >= 1 && O_hp != 0))) g_locked = true;
+    if (g_moveCount > 0) g_lastMoveTime = CFAbsoluteTimeGetCurrent();
+
+    // lock only when it looks like real units: visible AND (moving OR has an hp field)
+    if (!g_locked && g_visCount >= 1 && (g_moveCount >= 1 || O_hp != 0)) g_locked = true;
 
     // keep cycling candidates until locked
     if (espOn && !g_locked && g_cands_ready && !g_cands.empty()) {
         double now = CFAbsoluteTimeGetCurrent();
-        if (now - g_candSince > 2.5) {
+        if (now - g_candSince > 2.0) {
             int nxt = g_candIdx + 1;
             if (nxt >= (int)g_cands.size()) { nxt = 0; g_rounds++; }
             set_candidate(nxt);
@@ -687,6 +733,25 @@ static void gm_tick_main(void) {
     CGContextFillRect(c, CGRectMake(4, 4, lsz.width + 10, lsz.height + 10));
     [ls drawAtPoint:CGPointMake(9, 9) withAttributes:at];
 
+    // always-visible full candidate list (right side) so the real hero class can be spotted
+    if (!g_cands.empty()) {
+        NSMutableString* cs = [NSMutableString stringWithFormat:@"CANDS %zu\n", g_cands.size()];
+        int maxc = (int)g_cands.size(); if (maxc > 42) maxc = 42;
+        for (int i = 0; i < maxc; ++i) {
+            if (i == g_candIdx) [cs appendFormat:@">%d n%d %s\n", i + 1, g_candCount[i], cname(g_cands[i]).c_str()];
+            else [cs appendFormat:@" %d n%d %s\n", i + 1, g_candCount[i], cname(g_cands[i]).c_str()];
+        }
+        UIFont* cf = [UIFont fontWithName:@"Menlo" size:9];
+        if (!cf) cf = [UIFont systemFontOfSize:9];
+        NSDictionary* at2 = @{ NSFontAttributeName: cf,
+                               NSForegroundColorAttributeName: [UIColor colorWithRed:0.75f green:1.f blue:0.75f alpha:1.f] };
+        CGSize csz = [cs sizeWithAttributes:at2];
+        CGFloat cx0 = rect.size.width - csz.width - 14;
+        CGContextSetRGBFillColor(c, 0, 0, 0, 0.72);
+        CGContextFillRect(c, CGRectMake(cx0 - 6, 6, csz.width + 12, csz.height + 12));
+        [cs drawAtPoint:CGPointMake(cx0, 12) withAttributes:at2];
+    }
+
     double now = CFAbsoluteTimeGetCurrent();
     bool showPages = !g_diag.empty() && (g_state < 2 || (now - g_t0 < 60.0));
     if (showPages) {
@@ -706,6 +771,8 @@ static void gm_tick_main(void) {
     }
 
     if (!pref("TIFFANY_esp_enable", false)) return;
+    // don't draw stale/lobby boxes: only when locked on a moving (in-battle) class
+    if (!g_locked || (CFAbsoluteTimeGetCurrent() - g_lastMoveTime) > 2.5) return;
     bool box = pref("TIFFANY_esp_box", true);
     bool nm  = pref("TIFFANY_esp_name", true);
     bool hp  = pref("TIFFANY_esp_health", true);
