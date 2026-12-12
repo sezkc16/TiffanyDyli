@@ -105,6 +105,8 @@ static IL2Method *M_getTr = nullptr, *M_getPos = nullptr, *M_setRot = nullptr, *
 static IL2Method *M_trKids = nullptr, *M_trChild = nullptr, *M_trParent = nullptr;
 static IL2Method *M_camMain = nullptr, *M_camAll = nullptr, *M_camGetFov = nullptr, *M_camSetFov = nullptr;
 static IL2Method *M_camW2VP = nullptr;
+static IL2Method *M_getGO = nullptr, *M_objName = nullptr, *M_getScale = nullptr;  // creep filter + scale probe
+static IL2Method *M_camPix = nullptr;   // aspect-glitch probe: real render rect vs screen
 static IL2Method *M_find = nullptr, *M_findBy = nullptr;
 static IL2Obj* g_objType = nullptr;
 static IL2Class* g_heroCls = nullptr;
@@ -273,6 +275,23 @@ static bool junk_name(const std::string& nm) {
            ci(nm, "alpha") || ci(nm, "walker") || ci(nm, "proxy") || ci(nm, "wrapper") ||
            ci(nm, "factory") || ci(nm, "builder") || ci(nm, "loader") || ci(nm, "updater") ||
            ci(nm, "unity") || ci(nm, "video") || ci(nm, "native") || ci(nm, "playerentry");
+}
+
+static std::string rd_name(uintptr_t str);   // fwd: defined in the frame section below
+
+// FIX (ESP): creeps/minions must never get boxes. Class names and (for the
+// renderer/view paths) GameObject names carry the tell: creep, minion,
+// soldier, siege, lane unit. Hero classes/models are named after the hero.
+static bool creep_name(const std::string& s) {
+    return ci(s, "creep") || ci(s, "minion") || ci(s, "soldier") ||
+           ci(s, "siege") || ci(s, "laneunit") || ci(s, "lane_unit");
+}
+static std::string go_name(IL2Obj* comp) {
+    if (!comp || !M_getGO || !M_objName) return "";
+    IL2Obj* go = il2_call(M_getGO, comp, nullptr);
+    if (!go) return "";
+    IL2Obj* sn = il2_call(M_objName, go, nullptr);
+    return sn ? rd_name((uintptr_t)sn) : "";
 }
 
 // how hero-like a class name is (higher = more likely the thing we want boxes on)
@@ -447,6 +466,9 @@ static void il2_init(void) {
     if (!K_obj || !K_cam) { g_stage = "no Object/Camera"; return; }
 
     M_getTr     = K_comp ? P_meth(K_comp, "get_transform", 0) : nullptr;
+    M_getGO     = K_comp ? P_meth(K_comp, "get_gameObject", 0) : nullptr;
+    M_objName   = P_meth(K_obj, "get_name", 0);
+    M_getScale  = K_tr ? P_meth(K_tr, "get_localScale", 0) : nullptr;
     M_getPos    = K_tr ? P_meth(K_tr, "get_position", 0) : nullptr;
     M_setRot    = K_tr ? P_meth(K_tr, "set_rotation", 1) : nullptr;
     M_getRot    = K_tr ? P_meth(K_tr, "get_rotation", 0) : nullptr;
@@ -458,6 +480,7 @@ static void il2_init(void) {
     M_camGetFov = P_meth(K_cam, "get_fieldOfView", 0);
     M_camSetFov = P_meth(K_cam, "set_fieldOfView", 1);
     M_camW2VP   = P_meth(K_cam, "WorldToViewportPoint", 1);
+    M_camPix    = P_meth(K_cam, "get_pixelRect", 0);
     M_find      = P_meth(K_obj, "FindObjectsOfType", 1);
     M_findBy    = P_meth(K_obj, "FindObjectsByType", 2);
     M_resFind   = K_res ? P_meth(K_res, "FindObjectsOfTypeAll", 1) : nullptr;
@@ -478,6 +501,12 @@ static void il2_init(void) {
             if (M_camGetFov) g_rd((uintptr_t)il2_call(M_camGetFov, cam, nullptr) + 0x10, &fov, sizeof(fov));
             if (g_nativeFov <= 0 && fov > 1) g_nativeFov = fov;
             dlog("campos: %.0f,%.0f,%.0f fov:%.0f", cp.x, cp.y, cp.z, fov);
+            if (M_camPix) {   // aspect probe: if pixelRect != full screen, the game
+                              // letterboxes and normalized W2VP coords need remapping
+                IL2Obj* pr = il2_call(M_camPix, cam, nullptr);
+                if (pr) { GVec3 r0{}; float r3 = 0; g_rd((uintptr_t)pr + 0x10, &r0, sizeof(r0)); g_rd((uintptr_t)pr + 0x10 + 12, &r3, 4);
+                          dlog("pixrect: %.0f,%.0f %.0fx%.0f", r0.x, r0.y, r0.z, r3); }
+            }
         }
     }
 
@@ -526,7 +555,7 @@ static void discover(void) {
             IL2Class* k = e.first;
             if (e.second < 1 || e.second > 40) continue;
             std::string nm = cname(k);
-            if (engine_base(nm) || junk_name(nm)) continue;
+            if (engine_base(nm) || junk_name(nm) || creep_name(nm)) continue;
             if (K_comp && !is_component(k)) continue;
             if (g_hpOff.find(k) == g_hpOff.end()) g_hpOff[k] = unit_field_off(k);
             if (!g_hpOff[k]) continue;
@@ -826,7 +855,7 @@ static int extra_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int
                 if (okf) g_infrontCount++;
                 if (okf && okh) {
                     g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                    if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                    if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
                         g.vis = true; g_visCount++;
                     }
                 }
@@ -935,7 +964,7 @@ static int named_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int
         if (okf) g_infrontCount++;
         if (okf && okh) {
             g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+            if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
                 g.vis = true; g_visCount++;
             }
         }
@@ -961,6 +990,7 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     std::vector<GVec3> seen;
     for (size_t ci = 0; ci < g_unitClasses.size(); ++ci) {
         IL2Class* k = g_unitClasses[ci];
+        if (creep_name(cname(k))) continue;   // FIX (ESP): creep classes never queue units
         uintptr_t off = g_hpOff.count(k) ? g_hpOff[k] : 0;
         if (!off) continue;
         int c2 = 0;
@@ -1002,7 +1032,7 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (okf) g_infrontCount++;
             if (okf && okh) {
                 g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
                     g.vis = true; g_visCount++;
                 }
             }
@@ -1050,7 +1080,7 @@ static int moving_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
         if (!k) continue;
         std::string nm = cname(k);
-        if (engine_base(nm)) continue;
+        if (engine_base(nm) || creep_name(nm)) continue;   // FIX (ESP): no creeps
         if (K_comp && !is_component(k)) continue;
         IL2Obj* tr = il2_call(M_getTr, o, nullptr);
         if (!tr) continue;
@@ -1095,7 +1125,7 @@ static int moving_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         if (okf) g_infrontCount++;
         if (okf && okh) {
             g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+            if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
                 g.vis = true; g_visCount++;
             }
         }
@@ -1160,6 +1190,7 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (!o) continue;
             IL2Class* k = P_objcls(o);
             if (!k) continue;
+            if (creep_name(cname(k))) continue;   // FIX (ESP): keep creeps out of the family sample
             if (K_comp && !is_component(k)) continue;   // ONLY components have a Transform
             IL2Obj* tr = il2_call(M_getTr, o, nullptr);
             if (!tr) continue;
@@ -1226,6 +1257,7 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             g_grpMemo[k] = (unsigned char)mem;
         } else mem = it->second;
         if (!mem) continue;
+        if (creep_name(cname(k))) continue;   // FIX (ESP): no boxes/lines on creeps
         IL2Obj* tr = il2_call(M_getTr, o, nullptr);
         if (!tr) continue;
         GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
@@ -1259,7 +1291,7 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         if (okf) g_infrontCount++;
         if (okf && okh) {
             g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+            if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
                 g.vis = true; g_visCount++;
             }
         }
@@ -1297,6 +1329,7 @@ static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (!tr) continue;
             GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
             if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+            if (creep_name(go_name(o)) || creep_name(cname(a ? P_objcls(o) : nullptr))) continue;   // FIX (ESP): no creeps
             if (haveSelf) {
                 float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
                 if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;      // us
@@ -1325,7 +1358,7 @@ static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (okf) g_infrontCount++;
             if (okf && okh) {
                 g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
                     g.vis = true; g_visCount++;
                 }
             }
@@ -1368,6 +1401,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         if (!tr) continue;
         GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
         if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        if (creep_name(go_name(o))) continue;   // FIX (ESP): no boxes/lines on creeps
         if (haveSelf) {
             float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
             if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
@@ -1395,7 +1429,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         if (okf) g_infrontCount++;
         if (okf && okh) {
             g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+            if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
                 g.vis = true; g_visCount++;
             }
         }
@@ -1456,8 +1490,10 @@ static void gm_frame(void) {
         float cur = bx_f(M_camGetFov ? il2_call(M_camGetFov, cam, nullptr) : nullptr, 90.f);
 
         if (droneOn) {
-            if (!g_prevDrone || g_nativeFov <= 0) g_nativeFov = cur;
-            else if (g_lastApplied > 0 && fabsf(cur - g_lastApplied) > 1.0f) g_nativeFov = cur;
+            // FIX (aspect): never recapture while drone is ON. The old chase-recapture
+            // locked the mid-animation FOV (video showed nf:30) and then multiplied
+            // from that wrong base, so even DEFAULT zoom (1.6x = identity) stretched.
+            if (g_nativeFov <= 0) g_nativeFov = cur;
             float factor = zoom / 1.6f;
             if (factor < 0.35f) factor = 0.35f;
             if (factor > 2.5f) factor = 2.5f;
@@ -1477,7 +1513,11 @@ static void gm_frame(void) {
                 g_camfov = f;
             } else {
                 g_camfov = cur;
-                g_nativeFov = cur;
+                // FIX (aspect): capture native only from a STABLE reading (3 frames
+                // within 0.05deg). Loading/cinematic FOV ramps poisoned nf before.
+                static float s_lastRaw = -1.f; static int s_same = 0;
+                if (fabsf(cur - s_lastRaw) < 0.05f) s_same++; else { s_same = 0; s_lastRaw = cur; }
+                if (s_same >= 2 && cur > 5.f && cur < 120.f) g_nativeFov = cur;
             }
             g_lastApplied = 0;
         }
@@ -1500,6 +1540,7 @@ static void gm_frame(void) {
     g_validCount = 0; g_infrontCount = 0; g_visCount = 0; g_moveCount = 0;
     float heroH = g_cmUnits ? 180.f : 1.8f;
     bool compOk = is_component(g_heroCls);
+    bool candCreep = creep_name(cname(g_heroCls));   // FIX (ESP): never draw a creep class as heroes
 
     for (int i = 0; i < n; ++i) {
         IL2Obj* h = il2_at((IL2Array*)arr, i);
@@ -1508,6 +1549,7 @@ static void gm_frame(void) {
         if (!tr) continue;
         GVec3 f = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
         if (f.x == 0 && f.y == 0 && f.z == 0) continue;
+        if (candCreep) continue;   // FIX (ESP): creep candidate class -> no boxes/lines at all
         g_validCount++;
 
         // track world movement: real units (heroes/minions) move, static props don't
@@ -1543,7 +1585,7 @@ static void gm_frame(void) {
             if (okf) g_infrontCount++;
             if (okh && okf) {
                 g.hnx = hnx; g.hny = hny; g.fnx = fnx; g.fny = fny;
-                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
                     g.vis = true; g_visCount++;
                 }
             }
@@ -1888,9 +1930,16 @@ static double g_touchT0 = 0;
         if (!g.vis) continue;
         CGFloat x1 = g.hnx * W, y1 = g.hny * H;
         CGFloat x2 = g.fnx * W, y2 = g.fny * H;
-        CGFloat top = MIN(y1, y2), bot = MAX(y1, y2);
-        CGFloat h = bot - top;
-        if (h < 10) { bot = top + 10; h = 10; }       // guarantee a visible box
+        CGFloat bot = y2;   // feet point anchors the box (renderer origins sit mid-model)
+        double th2 = tan((double)g_camfov * 3.14159265 / 360.0);
+        float depthM = g.dist > 0.5f ? g.dist : 30.f;
+        // FIX (aspect): screen-true box height from depth+FOV instead of projecting a
+        // world-space head point -- in top-down view that overshot into tall skinny
+        // rectangles floating off the model. 2.2m ~ hero model incl. effects.
+        CGFloat h = (CGFloat)(2.2 / (2.0 * depthM * th2)) * H;
+        if (h < 14) h = 14;
+        if (h > H * 0.5f) h = H * 0.5f;
+        CGFloat top = bot - h;
         CGFloat cx = (x1 + x2) * 0.5f;
         CGFloat cyc = (top + bot) * 0.5f;
         // merge duplicate boxes for the same hero (class can have 2 objects per hero)
