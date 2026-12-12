@@ -10,7 +10,7 @@
 static UIColor *C(uint32_t h){return [UIColor colorWithRed:((h>>16)&255)/255.0 green:((h>>8)&255)/255.0 blue:(h&255)/255.0 alpha:1];}
 static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:s weight:UIImageSymbolWeightSemibold]];}
 // Skin pack hosted on GitHub (upload Skins/Alucard_Star_Wars.zip to the repo)
-static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/sezkc16/TiffanyDyli/main/Skins/Alucard_Star_Wars.zip";
+static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/sezkc16/TiffanyDyli/main/Skins/Alucard%20Star%20Wars%20by%20Toji_iOS.zip";
 @interface Tiff : NSObject
 @property (nonatomic,strong) UIWindow *win;
 @property (nonatomic,strong) UIButton *floatBtn,*restoreBtn,*closeBtn;
