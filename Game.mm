@@ -135,6 +135,12 @@ static double g_candSince = 0;
 static int g_moveCount = 0;
 static double g_lastMoveTime = 0;
 static double g_lastVisTime = 0;
+// FIX (glitch): "in battle" = units seen on screen within the last 15s. All
+// debug panels + the tap box gate on this, so splash/lobby/loading stay clean
+// instead of overlay blocks sitting on the MLBB logo and lobby art.
+static bool battle_now(void) {
+    return g_lastVisTime > 0 && (CFAbsoluteTimeGetCurrent() - g_lastVisTime) < 15.0;
+}
 static std::map<void*, GVec3> g_lastPos;
 static std::map<void*, float> g_moveAccum;
 static int g_imgCount = 0, g_totalObjs = 0, g_enumMode = 0;
@@ -1489,7 +1495,9 @@ static void gm_frame(void) {
         g_camrot = bx_quat(M_getRot ? il2_call(M_getRot, ctr, nullptr) : nullptr);
         float cur = bx_f(M_camGetFov ? il2_call(M_camGetFov, cam, nullptr) : nullptr, 90.f);
 
-        if (droneOn) {
+        if (droneOn && (fabsf(g_campos.y) >= 5.f || battle_now())) {
+            // FIX (glitch): drone FOV is never applied to splash/lobby cameras
+            // (their campos.y ~1) -- only the battle camera gets zoomed.
             // FIX (aspect): never recapture while drone is ON. The old chase-recapture
             // locked the mid-animation FOV (video showed nf:30) and then multiplied
             // from that wrong base, so even DEFAULT zoom (1.6x = identity) stretched.
@@ -1772,7 +1780,9 @@ static void gm_tick_main(void) {
 // ---------------- overlay ----------------
 // small tap area in the bottom-right corner: tap = next candidate class (manual select)
 static CGRect g_tapRect(CGRect b) {
-    return CGRectMake(b.size.width * 0.5f - 108, 8, 216, 110);
+    // FIX (glitch): was a 216x110 block floating mid-screen even on splash.
+    // Smaller, and now only drawn in battle (see drawRect gate).
+    return CGRectMake(b.size.width * 0.5f - 88, 6, 176, 76);
 }
 static double g_touchT0 = 0;
 
@@ -1801,6 +1811,7 @@ static double g_touchT0 = 0;
 - (void)drawRect:(CGRect)rect {
     CGContextRef c = UIGraphicsGetCurrentContext();
     if (!c) return;
+    bool inMatch = battle_now();   // FIX (glitch): debug panels only in battle
 
     UIFont* f = [UIFont fontWithName:@"Menlo" size:10];
     if (!f) f = [UIFont boldSystemFontOfSize:10];
@@ -1826,14 +1837,17 @@ static double g_touchT0 = 0;
     }
     NSString* ls = [NSString stringWithUTF8String:info];
     CGSize lsz = [ls sizeWithAttributes:at];
-    CGContextSetRGBFillColor(c, 0, 0, 0, 0.65);
-    CGContextFillRect(c, CGRectMake(4, 4, lsz.width + 10, lsz.height + 10));
-    [ls drawAtPoint:CGPointMake(9, 9) withAttributes:at];
+    if (inMatch) {
+        CGContextSetRGBFillColor(c, 0, 0, 0, 0.65);
+        CGContextFillRect(c, CGRectMake(4, 4, lsz.width + 10, lsz.height + 10));
+        [ls drawAtPoint:CGPointMake(9, 9) withAttributes:at];
+    }
 
-    // always-visible full candidate list (right side) so the real hero class can be spotted
-    if (!g_cands.empty()) {
+    // candidate list (right side) -- battle only, capped height (was 42 lines
+    // covering the whole right edge of the screen in lobby and match alike)
+    if (inMatch && !g_cands.empty()) {
         NSMutableString* cs = [NSMutableString stringWithFormat:@"CANDS %zu\n", g_cands.size()];
-        int maxc = (int)g_cands.size(); if (maxc > 42) maxc = 42;
+        int maxc = (int)g_cands.size(); if (maxc > 14) maxc = 14;
         for (int i = 0; i < maxc; ++i) {
             if (i == g_candIdx) [cs appendFormat:@">%d n%d %s\n", i + 1, g_candCount[i], cname(g_cands[i]).c_str()];
             else [cs appendFormat:@" %d n%d %s\n", i + 1, g_candCount[i], cname(g_cands[i]).c_str()];
@@ -1850,10 +1864,10 @@ static double g_touchT0 = 0;
     }
 
     // named-class hits (bottom-left): tells us exactly which class names exist in this build
-    if (!g_namedName.empty()) {
+    if (inMatch && !g_namedName.empty()) {
         NSMutableString* ns = [NSMutableString stringWithFormat:@"NAMED %zu", g_namedName.size()];
         int shown = 0;
-        for (size_t i = 0; i < g_namedName.size() && shown < 12; ++i) {
+        for (size_t i = 0; i < g_namedName.size() && shown < 6; ++i) {
             if (g_namedCount[i] <= 0) continue;
             [ns appendFormat:@"\n%s%s n=%d", ((int)i == g_namedPick) ? ">" : " ",
              g_namedName[i].c_str(), g_namedCount[i]];
@@ -1871,8 +1885,9 @@ static double g_touchT0 = 0;
         [ns drawAtPoint:CGPointMake(nx0, ny0) withAttributes:at3];
     }
 
-    // tap button (bottom-right): current class + "TAP = NEXT"
-    {
+    // tap button: current class + "HOLD = NEXT" -- battle only (was drawn on
+    // splash/lobby as an empty - [0/0] block floating mid-screen)
+    if (inMatch && !g_cands.empty()) {
         CGRect br = g_tapRect(rect);
         CGContextSetRGBFillColor(c, 0, 0, 0, 0.7);
         CGContextFillRect(c, br);
@@ -1900,7 +1915,7 @@ static double g_touchT0 = 0;
     }
 
     double now = CFAbsoluteTimeGetCurrent();
-    bool showPages = !g_diag.empty() && (g_state < 2 || (now - g_t0 < 60.0));
+    bool showPages = inMatch && !g_diag.empty() && (now - g_t0 < 60.0);
     if (showPages) {
         int per = 8;
         int total = (int)g_diag.size();
