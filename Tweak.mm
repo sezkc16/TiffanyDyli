@@ -346,7 +346,7 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
     BOOL scoped=[url startAccessingSecurityScopedResource];
     NSString *dest=[dir stringByAppendingPathComponent:url.lastPathComponent];
     if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
-    [fm copyItemAtURL:url toPath:dest error:nil];
+        [fm copyItemAtURL:url toURL:[NSURL fileURLWithPath:dest] error:nil];
     if(scoped)[url stopAccessingSecurityScopedResource];
   }
   [self build];
