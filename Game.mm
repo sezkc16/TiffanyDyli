@@ -100,6 +100,7 @@ static IL2Obj* il2_call(IL2Method* m, void* obj, void** p) {
 // ---------------- state ----------------
 static IL2Image* g_core = nullptr;
 static IL2Class *K_obj = nullptr, *K_comp = nullptr, *K_tr = nullptr, *K_cam = nullptr;
+static IL2Class *K_skinned = nullptr, *K_anim = nullptr;
 static IL2Method *M_getTr = nullptr, *M_getPos = nullptr, *M_setRot = nullptr, *M_getRot = nullptr;
 static IL2Method *M_trKids = nullptr, *M_trChild = nullptr, *M_trParent = nullptr;
 static IL2Method *M_camMain = nullptr, *M_camAll = nullptr, *M_camGetFov = nullptr, *M_camSetFov = nullptr;
@@ -438,7 +439,10 @@ static void il2_init(void) {
     K_tr   = P_cls(g_core, "UnityEngine", "Transform");
     K_cam  = P_cls(g_core, "UnityEngine", "Camera");
     K_res  = P_cls(g_core, "UnityEngine", "Resources");
-    dlog("cls: obj=%d comp=%d tr=%d cam=%d res=%d", K_obj ? 1 : 0, K_comp ? 1 : 0, K_tr ? 1 : 0, K_cam ? 1 : 0, K_res ? 1 : 0);
+    K_skinned = P_cls(g_core, "UnityEngine", "SkinnedMeshRenderer");
+    K_anim    = P_cls(g_core, "UnityEngine", "Animator");
+    dlog("cls: obj=%d comp=%d tr=%d cam=%d res=%d sk=%d an=%d", K_obj ? 1 : 0, K_comp ? 1 : 0,
+         K_tr ? 1 : 0, K_cam ? 1 : 0, K_res ? 1 : 0, K_skinned ? 1 : 0, K_anim ? 1 : 0);
     if (!K_obj || !K_cam) { g_stage = "no Object/Camera"; return; }
 
     M_getTr     = K_comp ? P_meth(K_comp, "get_transform", 0) : nullptr;
@@ -1083,6 +1087,71 @@ static int moving_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     return added;
 }
 
+// Strategy 5: RENDERERS. An enemy hero cannot be drawn on screen without a skinned mesh,
+// so every hero model in the scene is found through SkinnedMeshRenderer instances.
+static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
+                          std::vector<GHero>& out, int sw, int sh) {
+    if (!cam || !M_getTr || !M_getPos) return 0;
+    IL2Class* k = K_skinned;
+    if (!k) return 0;
+    int c = 0;
+    IL2Obj* a = find_all(type_of(k), &c);
+    if (c <= 0) return 0;
+    if (c > 60) c = 60;
+
+    float heroH  = g_cmUnits ? 180.f : 1.8f;
+    float tolSelf = g_cmUnits ? 150.f : 1.5f;
+    float nearY   = g_cmUnits ? 600.f : 6.f;
+    int added = 0;
+    std::vector<GVec3> seen;
+    for (int i = 0; i < c; ++i) {
+        IL2Obj* o = il2_at((IL2Array*)a, i);
+        if (!o) continue;
+        IL2Obj* tr = il2_call(M_getTr, o, nullptr);
+        if (!tr) continue;
+        GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
+        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        if (haveSelf) {
+            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+            if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
+            if (fabsf(dy) > nearY) continue;                              // sky / background props
+        }
+        bool dup = false;
+        for (size_t s = 0; s < seen.size(); ++s) {
+            float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
+            if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
+        }
+        if (dup) continue;
+        seen.push_back(p);
+
+        GHero g;
+        g.feet = p;
+        g.head = GVec3{ p.x, p.y + heroH, p.z };
+        g.hp = 100.f;
+        g.name.clear();
+        float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
+        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
+        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
+        float fnx, fny, hnx, hny;
+        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+        if (okf) g_infrontCount++;
+        if (okf && okh) {
+            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
+            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                g.vis = true; g_visCount++;
+            }
+        }
+        out.push_back(g);
+        added++;
+    }
+    if (added > 0) {
+        char b[32]; snprintf(b, sizeof(b), "R%d/%d", added, c);
+        g_unitDiag = b;
+    }
+    return added;
+}
+
 static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
     float L = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -1237,10 +1306,12 @@ static void gm_frame(void) {
             sp = bx_vec(il2_call(M_getPos, selfTr, nullptr));
             haveSp = !(sp.x == 0 && sp.y == 0 && sp.z == 0);
         }
-        int ex = extra_units(cam, selfTr, out, sw, sh);
-        if (ex <= 0) ex = named_units(cam, selfTr, out, sw, sh);          // class-name search
-        if (ex <= 0 && haveSp) ex = field_units(cam, sp, haveSp, out, sw, sh);  // hp-field search
-        if (ex <= 0 && haveSp) ex = moving_units(cam, sp, haveSp, out, sw, sh); // movement search
+        int ex = 0;
+        if (haveSp) ex = renderer_units(cam, sp, haveSp, out, sw, sh);      // hero models (best)
+        if (ex <= 0 && haveSp) ex = moving_units(cam, sp, haveSp, out, sw, sh);   // movement
+        if (ex <= 0 && haveSp) ex = field_units(cam, sp, haveSp, out, sw, sh);    // hp field
+        if (ex <= 0) ex = named_units(cam, selfTr, out, sw, sh);            // class name
+        if (ex <= 0) ex = extra_units(cam, selfTr, out, sw, sh);            // transform chain
         if (ex > 0) {
             g_childUnits = ex;
             // drop the box on ourselves (the unit list contains us too)
