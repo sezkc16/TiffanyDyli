@@ -121,6 +121,8 @@ static bool g_confident = false;
 static bool g_manual = false;
 static GVec3 g_anchorPos;
 static bool g_anchorTried = false;
+static bool g_cmUnits = true;       // used by the movement probe
+static std::map<IL2Class*, GVec3> g_clsPrevAvg;
 static bool g_inited = false;
 static bool g_cands_ready = false;
 static double g_lastDiscover = 0;
@@ -189,9 +191,21 @@ static bool is_component(IL2Class* k) {
     while (c && guard++ < 64) {
         if (c == K_comp) return true;
         if (!P_parent) break;
+        c = P_parent(c);    }
+    return false;
+}
+// look a field up through the class hierarchy (hp/name usually sit in a base class)
+static IL2Field* field_up(IL2Class* k, const char* nm) {
+    if (!k || !nm || !P_field) return nullptr;
+    IL2Class* c = k;
+    int g = 0;
+    while (c && g++ < 10) {
+        IL2Field* f = P_field(c, nm);
+        if (f) return f;
+        if (!P_parent) break;
         c = P_parent(c);
     }
-    return false;
+    return nullptr;
 }
 static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
     *count = 0;
@@ -253,7 +267,15 @@ static bool junk_name(const std::string& nm) {
            ci(nm, "tween") || ci(nm, "sendmessage") || ci(nm, "handler") || ci(nm, "entry") ||
            ci(nm, "alpha") || ci(nm, "walker") || ci(nm, "proxy") || ci(nm, "wrapper") ||
            ci(nm, "factory") || ci(nm, "builder") || ci(nm, "loader") || ci(nm, "updater") ||
-           ci(nm, "unity") || ci(nm, "video") || ci(nm, "native") || ci(nm, "playerentry");
+           ci(nm, "unity") || ci(nm, "video") || ci(nm, "native") || ci(nm, "playerentry") ||
+           ci(nm, "sdk") || ci(nm, "google") || ci(nm, "faceb") || ci(nm, "tiktok") ||
+           ci(nm, "social") || ci(nm, "widget") || ci(nm, "advert") || ci(nm, "analytics") ||
+           ci(nm, "render") || ci(nm, "reflect") || ci(nm, "bloom") || ci(nm, "guid") ||
+           ci(nm, "crc") || ci(nm, "bone") || ci(nm, "creator") || ci(nm, "path") ||
+           ci(nm, "agora") || ci(nm, "login") || ci(nm, "account") || ci(nm, "menu") ||
+           ci(nm, "main") || ci(nm, "manifest") || ci(nm, "permission") ||
+           ci(nm, "notification") || ci(nm, "purchase") || ci(nm, "billing") ||
+           ci(nm, "shop") || ci(nm, "iap") || ci(nm, "container") || ci(nm, "show");
 }
 
 // how hero-like a class name is (higher = more likely the thing we want boxes on)
@@ -465,6 +487,7 @@ static void il2_init(void) {
 }
 
 // build hero-candidate list from the current scene (only meaningful once the battle scene is loaded)
+static GVec3 bx_vec(IL2Obj* o);   // defined below
 static void discover(void) {
     if (!g_inited) return;
     int cnt = 0;
@@ -489,39 +512,81 @@ static void discover(void) {
     }
 
     struct Cand { int score; int dist; int count; IL2Class* k; };
-    std::vector<Cand> cs;       // clean game classes
-    std::vector<Cand> csLoose;  // fallback: only Unity internals removed
+    std::vector<Cand> cs;
     for (auto& e : hist) {
         std::string nm = cname(e.first);
-        int r0 = name_rank(nm);
-        int maxc = (r0 >= 70) ? 400 : 120;   // hero-ish classes can have many instances
-        if (e.second < 1 || e.second > maxc) continue;
+        if (e.second < 1 || e.second > 600) continue;
         if (engine_base(nm)) continue;
+        IL2Class* k = e.first;
+        if (K_comp && !is_component(k)) continue;   // needs a Transform to be drawable
 
         int sc = 0;
-        int r = r0;
-        if (r > 0) sc = r;
-        else if (ci(nm, "character")) sc = 70;
-        else if (ci(nm, "battle")) sc = 40;
+        int r = name_rank(nm);
+        if (r > 0) sc = r * 10;
+        else if (ci(nm, "character")) sc = 700;
+        else if (ci(nm, "battle")) sc = 400;
+        if (junk_name(nm)) sc -= 2000;              // kept in list, just ranked low
 
-        IL2Class* k = e.first;
+        // a real hero list has several objects; a 1-object class is usually you/camera
+        if (r >= 70) {
+            if (e.second >= 2 && e.second <= 60) sc += 150;
+            else if (e.second == 1) sc -= 150;
+            else if (e.second <= 200) sc += 40;
+            else sc -= 100;
+        }
+
         int fsc = 0;
         if (P_field) {
-            if (P_field(k, "hp") || P_field(k, "Hp") || P_field(k, "HP") ||
-                P_field(k, "health") || P_field(k, "HpValue") || P_field(k, "curHp")) fsc += 40;
-            if (P_field(k, "name") || P_field(k, "playerName") ||
-                P_field(k, "heroName") || P_field(k, "nickName")) fsc += 40;
-            if (P_field(k, "team") || P_field(k, "camp") || P_field(k, "side") ||
-                P_field(k, "teamId")) fsc += 20;
+            if (field_up(k, "hp") || field_up(k, "Hp") || field_up(k, "HP") ||
+                field_up(k, "health") || field_up(k, "HpValue") || field_up(k, "curHp")) fsc += 60;
+            if (field_up(k, "name") || field_up(k, "playerName") ||
+                field_up(k, "heroName") || field_up(k, "nickName") || field_up(k, "mName")) fsc += 60;
+            if (field_up(k, "team") || field_up(k, "camp") || field_up(k, "side") ||
+                field_up(k, "teamId") || field_up(k, "mCamp")) fsc += 40;
         }
 
         int dist = e.second > 10 ? e.second - 10 : 10 - e.second;
-        Cand cd{ sc + fsc, dist, e.second, k };
-        bool comp = !K_comp || is_component(k);   // must have a Transform to be drawable
-        if (junk_name(nm) || !comp) csLoose.push_back(cd);
-        else cs.push_back(cd);
+        cs.push_back(Cand{ sc + fsc, dist, e.second, k });
     }
-    if (cs.size() < 2) cs.insert(cs.end(), csLoose.begin(), csLoose.end());
+    std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.dist != b.dist) return a.dist < b.dist;
+        return a.count > b.count;
+    });
+
+    // MOVEMENT PROBE: heroes walk, static SDK props / towers do not. +400 for classes that moved.
+    {
+        int probe = (int)cs.size(); if (probe > 18) probe = 18;
+        for (int i = 0; i < probe; ++i) {
+            int c2 = 0;
+            IL2Obj* a2 = find_all(type_of(cs[i].k), &c2);
+            if (c2 <= 0) continue;
+            int lim = c2 > 8 ? 8 : c2;
+            GVec3 sum = { 0, 0, 0 };
+            int got = 0;
+            for (int j = 0; j < lim; ++j) {
+                IL2Obj* o = il2_at((IL2Array*)a2, j);
+                if (!o) continue;
+                IL2Obj* tr = M_getTr ? il2_call(M_getTr, o, nullptr) : nullptr;
+                if (!tr) continue;
+                GVec3 p = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
+                if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+                sum.x += p.x; sum.y += p.y; sum.z += p.z; got++;
+            }
+            if (got == 0) continue;
+            GVec3 avg = { sum.x / got, sum.y / got, sum.z / got };
+            auto it = g_clsPrevAvg.find(cs[i].k);
+            if (it != g_clsPrevAvg.end()) {
+                float dx = avg.x - it->second.x, dy = avg.y - it->second.y, dz = avg.z - it->second.z;
+                float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                float need = g_cmUnits ? 25.f : 0.25f;
+                if (d > need) cs[i].score += 400;
+                dlog("mv %s n=%d d=%.1f", cname(cs[i].k).c_str(), c2, d);
+            }
+            g_clsPrevAvg[cs[i].k] = avg;
+        }
+    }
+
     std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.dist != b.dist) return a.dist < b.dist;
@@ -602,8 +667,7 @@ static GVec3 g_campos;
 static GQuat g_camrot;
 static float g_camfov = 90;
 static bool g_camok = false;
-static bool g_cmUnits = true;
-static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
+// (g_cmUnits declared earlier)static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
 static int g_scrW = 0, g_scrH = 0;
 static CGFloat g_scale = 2;
 
@@ -833,8 +897,12 @@ static void gm_frame(void) {
 // If we are stuck on a class that holds only one object (your own hero), find the class that
 // ALSO contains that same object but has more instances - that is the real hero/unit list.
 static void anchor_switch(void) {
-    if (g_anchorTried || g_cands.size() < 2) return;
+    static double lastTry = 0;
+    if (g_cands.size() < 2) return;
     if (g_objcount > 2) return;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now - lastTry < 8.0) return;   // retry every 8s, cheap
+    lastTry = now;
     g_anchorTried = true;
     float lim = g_cmUnits ? 300.f : 3.f;
     for (size_t i = 0; i < g_cands.size(); ++i) {
@@ -1052,7 +1120,6 @@ static double g_touchT0 = 0;
 
     if (!pref("TIFFANY_esp_enable", false)) return;
     // ESP ON => always draw whatever is visible for the selected class (no lock gating)
-    if (g_objcount < 2) return;   // single-object class = only yourself, never draw that
     bool box = pref("TIFFANY_esp_box", true);
     bool nm  = pref("TIFFANY_esp_name", true);
     bool hp  = pref("TIFFANY_esp_health", true);
