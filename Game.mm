@@ -130,6 +130,7 @@ static double g_candSince = 0;
 // movement tracking (needed by set_candidate below, so declared here)
 static int g_moveCount = 0;
 static double g_lastMoveTime = 0;
+static double g_lastVisTime = 0;
 static std::map<void*, GVec3> g_lastPos;
 static std::map<void*, float> g_moveAccum;
 static int g_imgCount = 0, g_totalObjs = 0, g_enumMode = 0;
@@ -485,7 +486,7 @@ static void discover(void) {
     std::vector<Cand> csLoose;  // fallback: only Unity internals removed
     for (auto& e : hist) {
         std::string nm = cname(e.first);
-        if (e.second < 1 || e.second > 60) continue;
+        if (e.second < 1 || e.second > 120) continue;
         if (engine_base(nm)) continue;
 
         int sc = 0;
@@ -773,9 +774,14 @@ static void gm_frame(void) {
     }
 
     if (g_moveCount > 0) g_lastMoveTime = CFAbsoluteTimeGetCurrent();
+    if (g_visCount > 0) g_lastVisTime = CFAbsoluteTimeGetCurrent();
+
+    // deadlock guard: locked on a class where nothing is on screen for a while -> unlock + cycle again
+    if (g_locked && !g_confident && !g_manual &&
+        CFAbsoluteTimeGetCurrent() - g_lastVisTime > 4.0) g_locked = false;
 
     // lock only when it looks like real units: visible AND (moving, has an hp field, or we know the class by name)
-    if (!g_locked && g_visCount >= 1 && (g_confident || g_moveCount >= 1 || O_hp != 0)) g_locked = true;
+    if (!g_locked && g_visCount >= 1 && (g_confident || g_manual || g_moveCount >= 1 || O_hp != 0)) g_locked = true;
 
     // keep cycling candidates until locked (but never walk away from a confident hero-named class)
     bool pinned = g_namedPickRank >= 70 && g_namedPick >= 0 &&
@@ -968,7 +974,9 @@ static double g_touchT0 = 0;
         int cn2 = (g_candIdx < (int)g_cands.size()) ? g_candCount[g_candIdx] : 0;
         NSString* l1 = [NSString stringWithFormat:@"%s [%d/%zu]", cn, g_cands.empty() ? 0 : g_candIdx + 1, g_cands.size()];
         NSString* l2 = [NSString stringWithFormat:@"n=%d  HOLD=NEXT", cn2];
-        NSString* l3 = [NSString stringWithFormat:@"vis=%d lock=%d cam=%d", g_visCount, g_locked ? 1 : 0, g_camok ? 1 : 0];
+        NSString* l3 = [NSString stringWithFormat:@"vis=%d lock=%d cam=%d esp=%d",
+                        g_visCount, g_locked ? 1 : 0, g_camok ? 1 : 0,
+                        pref("TIFFANY_esp_enable", false) ? 1 : 0];
         [l1 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 7) withAttributes:atb];
         [l2 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 27) withAttributes:atb];
         [l3 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 47) withAttributes:atb];
@@ -995,7 +1003,7 @@ static double g_touchT0 = 0;
     if (!pref("TIFFANY_esp_enable", false)) return;
     // don't draw stale/lobby boxes: only when locked on a moving (in-battle) class
     if (!g_locked) return;
-    if (!g_confident && (CFAbsoluteTimeGetCurrent() - g_lastMoveTime) > 2.5) return;
+    if (!g_manual && !g_confident && (CFAbsoluteTimeGetCurrent() - g_lastMoveTime) > 2.5) return;
     bool box = pref("TIFFANY_esp_box", true);
     bool nm  = pref("TIFFANY_esp_name", true);
     bool hp  = pref("TIFFANY_esp_health", true);
