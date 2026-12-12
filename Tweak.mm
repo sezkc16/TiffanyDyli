@@ -764,15 +764,23 @@ static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/se
   NSArray *bases=@[
     [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject],
     [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,NSUserDomainMask,YES)firstObject],
+    [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,NSUserDomainMask,YES)firstObject],
     [NSBundle mainBundle].bundlePath,
   ];
-  NSString *probe=@"Art/ios/h/hero_alucard_skin.unity3d";
+  NSArray *probes=@[@"Art/ios/h/hero_alucard_skin.unity3d",@"ios/Art/ios/h/hero_alucard_skin.unity3d"];
   for(NSString *base in bases){
     if(!base)continue;
-    if([fm fileExistsAtPath:[base stringByAppendingPathComponent:probe]])return base;
+    for(NSString *probe in probes){
+      NSString *probePath=[base stringByAppendingPathComponent:probe];
+      if([fm fileExistsAtPath:probePath]){
+        NSString *root=[[[probePath stringByDeletingLastPathComponent]stringByDeletingLastPathComponent]stringByDeletingLastPathComponent];
+        root=[root stringByDeletingLastPathComponent];
+        if([root rangeOfString:@"TiffanyPacks"].location==NSNotFound)return root;
+      }
+    }
     NSUInteger baseDepth=[base componentsSeparatedByString:@"/"].count;
     NSMutableArray *queue=[NSMutableArray arrayWithObject:base];
-    for(NSUInteger qi=0;qi<queue.count&&qi<3000;qi++){
+    for(NSUInteger qi=0;qi<queue.count&&qi<20000;qi++){
       NSString *dir=queue[qi];
       NSArray *items=[fm contentsOfDirectoryAtPath:dir error:nil];
       for(NSString *item in items){
@@ -781,10 +789,14 @@ static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/se
         BOOL isDir=NO;
         if(![fm fileExistsAtPath:full isDirectory:&isDir]||!isDir)continue;
         if([item isEqualToString:@"Art"]){
-          NSString *probeFull=[full stringByAppendingPathComponent:@"ios/h/hero_alucard_skin.unity3d"];
-          if([fm fileExistsAtPath:probeFull])return [full stringByDeletingLastPathComponent];
+          NSString *iosDir=[full stringByAppendingPathComponent:@"ios"];
+          BOOL iosIsDir=NO;
+          if([fm fileExistsAtPath:iosDir isDirectory:&iosIsDir]&&iosIsDir){
+            NSString *root=[full stringByDeletingLastPathComponent];
+            if([root rangeOfString:@"TiffanyPacks"].location==NSNotFound)return root;
+          }
         }
-        if([full componentsSeparatedByString:@"/"].count<baseDepth+4)[queue addObject:full];
+        if([full componentsSeparatedByString:@"/"].count<baseDepth+6)[queue addObject:full];
       }
     }
   }
