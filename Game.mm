@@ -667,7 +667,8 @@ static GVec3 g_campos;
 static GQuat g_camrot;
 static float g_camfov = 90;
 static bool g_camok = false;
-// (g_cmUnits declared earlier)static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
+// (g_cmUnits declared earlier)
+static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
 static int g_scrW = 0, g_scrH = 0;
 static CGFloat g_scale = 2;
 
@@ -1088,7 +1089,9 @@ static double g_touchT0 = 0;
         NSDictionary* atb = @{ NSFontAttributeName: bf,
                                NSForegroundColorAttributeName: [UIColor colorWithRed:0.6f green:1.f blue:0.6f alpha:1.f] };
 
-        const char* cn = (g_cands.empty() || g_candIdx >= (int)g_cands.size()) ? "-" : cname(g_cands[g_candIdx]).c_str();
+        std::string cnStr = (g_cands.empty() || g_candIdx >= (int)g_cands.size())
+                            ? std::string("-") : cname(g_cands[g_candIdx]);
+        const char* cn = cnStr.c_str();
         int cn2 = (g_candIdx < (int)g_cands.size()) ? g_candCount[g_candIdx] : 0;
         NSString* l1 = [NSString stringWithFormat:@"%s [%d/%zu]", cn, g_cands.empty() ? 0 : g_candIdx + 1, g_cands.size()];
         NSString* l2 = [NSString stringWithFormat:@"n=%d  HOLD=NEXT", cn2];
