@@ -120,6 +120,11 @@ static std::vector<IL2Class*> g_cands;
 static std::vector<int> g_candCount;
 static int g_candIdx = 0;
 static double g_candSince = 0;
+// movement tracking (needed by set_candidate below, so declared here)
+static int g_moveCount = 0;
+static double g_lastMoveTime = 0;
+static std::map<void*, GVec3> g_lastPos;
+static std::map<void*, float> g_moveAccum;
 static int g_imgCount = 0, g_totalObjs = 0, g_enumMode = 0;
 static IL2Class* K_res = nullptr;
 static IL2Method* M_resFind = nullptr;
@@ -442,10 +447,6 @@ static float g_camfov = 90;
 static bool g_camok = false;
 static bool g_cmUnits = true;
 static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
-static int g_moveCount = 0;
-static double g_lastMoveTime = 0;
-static std::map<void*, GVec3> g_lastPos;
-static std::map<void*, float> g_moveAccum;
 static int g_scrW = 0, g_scrH = 0;
 static CGFloat g_scale = 2;
 
