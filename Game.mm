@@ -12,10 +12,10 @@
 #include <map>
 #include <algorithm>
 
-// TIFFANY game module v3
-// - diagnostic overlay (on-screen pages + Documents/tiffany_diag.txt)
-// - ESP / Aim Assist / Drone View using il2cpp calls
-// Reads the same keys the panel writes: TIFFANY_esp_* / TIFFANY_aim_* / TIFFANY_drone_*
+// TIFFANY game module v4
+// - Drone View: native FOV tracked, zoom factor = zoom/1.6 (zoom in < 1.6 < zoom out)
+// - ESP: auto class discovery + candidate cycling until boxes are visible
+// - diagnostic pages + Documents/tiffany_diag.txt
 
 typedef struct { float x, y, z; } GVec3;
 typedef struct { float x, y, z, w; } GQuat;
@@ -98,8 +98,14 @@ static IL2Class* g_heroCls = nullptr;
 static IL2Obj* g_heroType = nullptr;
 static size_t O_hp = 0, O_maxhp = 0, O_name = 0;
 static int g_state = 0;
-static float g_baseFov = 0;
+static float g_nativeFov = 0;
+static bool g_prevDrone = false;
 static double g_t0 = 0, g_lastBoot = 0;
+
+static std::vector<IL2Class*> g_cands;
+static std::vector<int> g_candCount;
+static int g_candIdx = 0;
+static double g_candSince = 0;
 
 static std::string g_stage = "boot";
 static std::vector<std::string> g_diag;
@@ -107,7 +113,7 @@ static std::vector<std::string> g_diag;
 static void dlog(const char* fmt, ...) {
     char buf[512];
     va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
-    if (g_diag.size() < 120) g_diag.push_back(std::string(buf));
+    if (g_diag.size() < 60) g_diag.push_back(std::string(buf));
     NSLog(@"[TIFFANY] %s", buf);
 }
 
@@ -167,6 +173,17 @@ static void write_diag(void) {
     NSLog(@"[TIFFANY] diag -> %@", p);
 }
 
+static void set_candidate(int i) {
+    if (g_cands.empty()) return;
+    if (i < 0) i = 0;
+    if (i >= (int)g_cands.size()) i = 0;
+    g_candIdx = i;
+    g_heroCls = g_cands[i];
+    g_heroType = type_of(g_heroCls);
+    g_candSince = CFAbsoluteTimeGetCurrent();
+    NSLog(@"[TIFFANY] candidate %d/%zu %s", i + 1, g_cands.size(), cname(g_heroCls).c_str());
+}
+
 static void boot_once(void) {
     g_diag.clear();
     dlog("esp:%d aim:%d drone:%d zoom:%.1f",
@@ -213,7 +230,6 @@ static void boot_once(void) {
          M_getTr ? 1 : 0, M_getPos ? 1 : 0, M_getRot ? 1 : 0,
          M_find ? 1 : 0, M_findBy ? 1 : 0, M_camMain ? 1 : 0);
 
-    // camera sanity: does invoke work at all?
     IL2Obj* cam = M_camMain ? il2_call(M_camMain, nullptr, nullptr) : nullptr;
     int all = 0;
     if (M_camAll) all = il2_len((IL2Array*)il2_call(M_camAll, nullptr, nullptr));
@@ -225,7 +241,7 @@ static void boot_once(void) {
             g_rd((uintptr_t)il2_call(M_getPos, ctr, nullptr) + 0x10, &cp, sizeof(cp));
             float fov = 0;
             if (M_camGetFov) g_rd((uintptr_t)il2_call(M_camGetFov, cam, nullptr) + 0x10, &fov, sizeof(fov));
-            if (g_baseFov <= 0 && fov > 1) g_baseFov = fov;
+            if (g_nativeFov <= 0 && fov > 1) g_nativeFov = fov;
             dlog("campos: %.0f,%.0f,%.0f fov:%.0f", cp.x, cp.y, cp.z, fov);
         }
     }
@@ -237,62 +253,66 @@ static void boot_once(void) {
     dlog("objects: %d", cnt);
     if (!arr || cnt <= 0) { g_stage = "FindObjectsOfType=0"; write_diag(); return; }
 
-    // histogram of live object classes
     std::map<IL2Class*, int> hist;
-    int scan = cnt > 6000 ? 6000 : cnt;
+    int scan = cnt > 8000 ? 8000 : cnt;
     for (int i = 0; i < scan; ++i) {
         IL2Obj* o = il2_at((IL2Array*)arr, i);
         if (!o) continue;
         IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
         if (k) hist[k]++;
     }
-    std::vector<std::pair<IL2Class*, int>> v(hist.begin(), hist.end());
-    std::sort(v.begin(), v.end(), [](const std::pair<IL2Class*, int>& a, const std::pair<IL2Class*, int>& b) {
-        return a.second > b.second;
-    });
-    dlog("classes live: %zu", v.size());
-    for (size_t i = 0; i < v.size() && i < 14; ++i)
-        dlog(" %d x %s", v[i].second, cname(v[i].first).c_str());
 
-    // pick a hero-ish class
-    IL2Class* pick = nullptr;
-    int pickCnt = 0;
-    for (auto& e : v) {
+    struct Cand { int score; int count; IL2Class* k; };
+    std::vector<Cand> cs;
+    for (auto& e : hist) {
         std::string nm = cname(e.first);
-        if (e.second < 2) continue;
-        if (ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") ||
-            ci(nm, "skin") || ci(nm, "info") || ci(nm, "manager")) continue;
-        if (ci(nm, "hero") && e.second <= 80) { pick = e.first; pickCnt = e.second; break; }
+        if (e.second < 1 || e.second > 120) continue;
+        if (ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") || ci(nm, "skin") ||
+            ci(nm, "info") || ci(nm, "manager") || ci(nm, "ui") || ci(nm, "text") ||
+            ci(nm, "sprite") || ci(nm, "material") || ci(nm, "shader") || ci(nm, "audio") ||
+            ci(nm, "font") || ci(nm, "clip") || ci(nm, "texture") || ci(nm, "mesh") ||
+            ci(nm, "loading") || ci(nm, "camera") || ci(nm, "image") || ci(nm, "render")) continue;
+        int sc = 0;
+        if (ci(nm, "hero")) sc = 100;
+        else if (ci(nm, "actor")) sc = 80;
+        else if (ci(nm, "character")) sc = 70;
+        else if (ci(nm, "unit")) sc = 60;
+        else if (ci(nm, "player")) sc = 50;
+        else if (ci(nm, "battle")) sc = 40;
+        else if (ci(nm, "monster") || ci(nm, "minion") || ci(nm, "creep") || ci(nm, "tower")) sc = 20;
+        if (sc == 0) continue;
+        cs.push_back(Cand{ sc, e.second, e.first });
     }
-    if (!pick) {
-        for (auto& e : v) {
-            std::string nm = cname(e.first);
-            if (e.second < 2) continue;
-            if (ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") ||
-                ci(nm, "skin") || ci(nm, "info") || ci(nm, "manager")) continue;
-            if ((ci(nm, "actor") || ci(nm, "character") || ci(nm, "unit") ||
-                 ci(nm, "player") || ci(nm, "battle")) && e.second <= 80) {
-                pick = e.first; pickCnt = e.second; break;
-            }
-        }
-    }
-    if (!pick) { g_stage = "no hero class"; dlog("RESULT: no hero class"); write_diag(); return; }
+    std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.count > b.count;
+    });
 
-    g_heroCls = pick;
-    g_heroType = type_of(pick);
-    dlog("HERO: %s n=%d type=%d", cname(pick).c_str(), pickCnt, g_heroType ? 1 : 0);
+    g_cands.clear();
+    g_candCount.clear();
+    for (size_t i = 0; i < cs.size() && i < 24; ++i) {
+        g_cands.push_back(cs[i].k);
+        g_candCount.push_back(cs[i].count);
+    }
+    dlog("cands: %zu", g_cands.size());
+    for (size_t i = 0; i < g_cands.size(); ++i)
+        dlog(" #%zu n=%d %s", i, g_candCount[i], cname(g_cands[i]).c_str());
+
+    if (g_cands.empty()) { g_stage = "no hero class"; dlog("RESULT: no class"); write_diag(); return; }
+
+    set_candidate(0);
 
     const char* hn[] = { "hp", "health", "Hp", "HP", "HpValue", "curHp" };
     const char* mn[] = { "maxHp", "maxHealth", "max_hp", "HpMax", "hpMax" };
     const char* nn[] = { "name", "playerName", "heroName", "nickName" };
-    for (int i = 0; i < 6 && !O_hp; ++i) { IL2Field* f = P_field(pick, hn[i]); if (f) O_hp = P_foff(f); }
-    for (int i = 0; i < 5 && !O_maxhp; ++i) { IL2Field* f = P_field(pick, mn[i]); if (f) O_maxhp = P_foff(f); }
-    for (int i = 0; i < 4 && !O_name; ++i) { IL2Field* f = P_field(pick, nn[i]); if (f) O_name = P_foff(f); }
-    dlog("fields: hp=%zu max=%zu name=%zu", O_hp, O_maxhp, O_name);
+    for (int i = 0; i < 6 && !O_hp; ++i) { IL2Field* f = P_field(g_heroCls, hn[i]); if (f) O_hp = P_foff(f); }
+    for (int i = 0; i < 5 && !O_maxhp; ++i) { IL2Field* f = P_field(g_heroCls, mn[i]); if (f) O_maxhp = P_foff(f); }
+    for (int i = 0; i < 4 && !O_name; ++i) { IL2Field* f = P_field(g_heroCls, nn[i]); if (f) O_name = P_foff(f); }
+    dlog("hp=%zu max=%zu name=%zu", O_hp, O_maxhp, O_name);
 
     g_state = 2;
     g_stage = "READY";
-    dlog("RESULT: ready (%s)", cname(pick).c_str());
+    dlog("RESULT: ready (%s)", cname(g_heroCls).c_str());
     write_diag();
 }
 
@@ -330,7 +350,7 @@ static GVec3 g_campos;
 static GQuat g_camrot;
 static float g_camfov = 90;
 static bool g_camok = false;
-static int g_objcount = 0, g_drawn = 0;
+static int g_objcount = 0, g_visCount = 0;
 
 static bool w2s(const GVec3& p, int w, int h, float& ox, float& oy) {
     if (!g_camok) return false;
@@ -390,23 +410,28 @@ static void gm_frame(void) {
     if (ctr) {
         g_campos = bx_vec(M_getPos ? il2_call(M_getPos, ctr, nullptr) : nullptr);
         g_camrot = bx_quat(M_getRot ? il2_call(M_getRot, ctr, nullptr) : nullptr);
-        float fov = bx_f(M_camGetFov ? il2_call(M_camGetFov, cam, nullptr) : nullptr, 90.f);
-        if (g_baseFov <= 0) g_baseFov = fov;
-        if (droneOn && M_camSetFov) {
-            float f = g_baseFov * zoom;
-            if (f < 40) f = 40;
+        float cur = bx_f(M_camGetFov ? il2_call(M_camGetFov, cam, nullptr) : nullptr, 90.f);
+
+        if (droneOn) {
+            if (g_nativeFov <= 0) g_nativeFov = cur;
+            float factor = zoom / 1.6f;
+            if (factor < 0.35f) factor = 0.35f;
+            if (factor > 2.5f) factor = 2.5f;
+            float f = g_nativeFov * factor;
+            if (f < 20) f = 20;
             if (f > 140) f = 140;
-            void* a[1] = { &f };
-            il2_call(M_camSetFov, cam, a);
+            if (M_camSetFov) { void* a[1] = { &f }; il2_call(M_camSetFov, cam, a); }
             g_camfov = f;
         } else {
-            if (M_camSetFov && fabsf(fov - g_baseFov) > 0.5f) {
-                float f = g_baseFov;
-                void* a[1] = { &f };
-                il2_call(M_camSetFov, cam, a);
+            if (g_nativeFov > 0 && fabsf(cur - g_nativeFov) > 0.5f) {
+                if (M_camSetFov) { float f = g_nativeFov; void* a[1] = { &f }; il2_call(M_camSetFov, cam, a); }
+                g_camfov = g_nativeFov;
+            } else {
+                g_camfov = cur;
+                g_nativeFov = cur;
             }
-            g_camfov = g_baseFov;
         }
+        g_prevDrone = droneOn;
         g_camok = true;
     } else {
         g_camok = false;
@@ -440,6 +465,14 @@ static void gm_frame(void) {
         }
         out.push_back(g);
     }
+    g_visCount = 0;
+    for (auto& g : out) if (g.vis) g_visCount++;
+
+    // if ESP is on but nothing is on screen for 3s, try the next candidate class
+    if (espOn && g_cands.size() > 1) {
+        double now = CFAbsoluteTimeGetCurrent();
+        if (g_visCount == 0 && now - g_candSince > 3.0) set_candidate(g_candIdx + 1);
+    }
 
     if (aimOn && g_camok && ctr && !out.empty()) {
         GHero* best = nullptr;
@@ -459,7 +492,6 @@ static void gm_frame(void) {
         }
     }
 
-    g_drawn = (int)out.size();
     g_heroes = std::move(out);
 }
 
@@ -470,7 +502,7 @@ static void gm_tick_main(void) {
     double now = CFAbsoluteTimeGetCurrent();
     if (now - g_lastBoot < 5.0) return;
     g_lastBoot = now;
-    if (g_state == 0) g_t0 = now;
+    if (g_state == 0 || g_t0 == 0) g_t0 = now;
     boot_once();
 }
 
@@ -481,25 +513,44 @@ static void gm_tick_main(void) {
     CGContextRef c = UIGraphicsGetCurrentContext();
     if (!c) return;
 
-    // diagnostic pages
-    if (!g_diag.empty()) {
+    UIFont* f = [UIFont fontWithName:@"Menlo" size:9];
+    if (!f) f = [UIFont boldSystemFontOfSize:9];
+    NSDictionary* at = @{ NSFontAttributeName: f,
+                          NSForegroundColorAttributeName: [UIColor colorWithRed:0.45f green:1.f blue:0.45f alpha:1.f] };
+
+    // live status line
+    char live[256];
+    if (g_state >= 2) {
+        snprintf(live, sizeof(live), "ESP:%d cls:%s [%d/%zu] obj:%d vis:%d cam:%d fov:%.0f nf:%.0f",
+                 pref("TIFFANY_esp_enable", false) ? 1 : 0,
+                 cname(g_heroCls).c_str(), g_candIdx + 1, g_cands.size(),
+                 g_objcount, g_visCount, g_camok ? 1 : 0, g_camfov, g_nativeFov);
+    } else {
+        snprintf(live, sizeof(live), "%s", g_stage.c_str());
+    }
+    NSString* ls = [NSString stringWithUTF8String:live];
+    CGSize lsz = [ls sizeWithAttributes:at];
+    CGContextSetRGBFillColor(c, 0, 0, 0, 0.6);
+    CGContextFillRect(c, CGRectMake(4, 4, lsz.width + 8, lsz.height + 8));
+    [ls drawAtPoint:CGPointMake(8, 8) withAttributes:at];
+
+    // diagnostic pages (first 45 seconds after ready)
+    double now = CFAbsoluteTimeGetCurrent();
+    bool showPages = !g_diag.empty() && (g_state < 2 || now - g_t0 < 45.0);
+    if (showPages) {
         int per = 8;
         int total = (int)g_diag.size();
         int pages = (total + per - 1) / per;
         if (pages < 1) pages = 1;
-        double t = CFAbsoluteTimeGetCurrent() - g_t0;
+        double t = now - g_t0;
         int page = pages ? (int)((long long)(t / 3.0) % pages) : 0;
         NSMutableString* s = [NSMutableString stringWithFormat:@"[%d/%d] %s\n", page + 1, pages, g_stage.c_str()];
         for (int i = page * per; i < (page + 1) * per && i < total; ++i)
             [s appendFormat:@"%s\n", g_diag[i].c_str()];
-        UIFont* f = [UIFont fontWithName:@"Menlo" size:9];
-        if (!f) f = [UIFont boldSystemFontOfSize:9];
-        NSDictionary* at = @{ NSFontAttributeName: f,
-                              NSForegroundColorAttributeName: [UIColor colorWithRed:0.45f green:1.f blue:0.45f alpha:1.f] };
         CGSize sz = [s sizeWithAttributes:at];
         CGContextSetRGBFillColor(c, 0, 0, 0, 0.6);
-        CGContextFillRect(c, CGRectMake(4, 4, sz.width + 8, sz.height + 8));
-        [s drawAtPoint:CGPointMake(8, 8) withAttributes:at];
+        CGContextFillRect(c, CGRectMake(4, 4 + lsz.height + 12, sz.width + 8, sz.height + 8));
+        [s drawAtPoint:CGPointMake(8, 4 + lsz.height + 16) withAttributes:at];
     }
 
     if (!pref("TIFFANY_esp_enable", false)) return;
