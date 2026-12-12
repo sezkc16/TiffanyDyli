@@ -508,7 +508,8 @@ static void discover(void) {
 
         int dist = e.second > 10 ? e.second - 10 : 10 - e.second;
         Cand cd{ sc + fsc, dist, e.second, k };
-        if (junk_name(nm)) csLoose.push_back(cd);
+        bool comp = !K_comp || is_component(k);   // must have a Transform to be drawable
+        if (junk_name(nm) || !comp) csLoose.push_back(cd);
         else cs.push_back(cd);
     }
     if (cs.size() < 2) cs.insert(cs.end(), csLoose.begin(), csLoose.end());
@@ -776,20 +777,21 @@ static void gm_frame(void) {
     if (g_moveCount > 0) g_lastMoveTime = CFAbsoluteTimeGetCurrent();
     if (g_visCount > 0) g_lastVisTime = CFAbsoluteTimeGetCurrent();
 
-    // deadlock guard: locked on a class where nothing is on screen for a while -> unlock + cycle again
-    if (g_locked && !g_confident && !g_manual &&
-        CFAbsoluteTimeGetCurrent() - g_lastVisTime > 4.0) g_locked = false;
+    // deadlock guard: nothing on screen for a while -> forget lock + confidence, cycle again
+    if (!g_manual && CFAbsoluteTimeGetCurrent() - g_lastVisTime > 3.0) {
+        if (g_locked || g_confident) { g_locked = false; g_confident = false; }
+    }
 
     // lock only when it looks like real units: visible AND (moving, has an hp field, or we know the class by name)
     if (!g_locked && g_visCount >= 1 && (g_confident || g_manual || g_moveCount >= 1 || O_hp != 0)) g_locked = true;
 
     // keep cycling candidates until locked (but never walk away from a confident hero-named class)
-    bool pinned = g_namedPickRank >= 70 && g_namedPick >= 0 &&
+    bool pinned = g_namedPickRank >= 70 && g_namedPick >= 0 && g_visCount > 0 &&
                   g_namedPick < (int)g_namedCls.size() && g_candIdx < (int)g_cands.size() &&
                   g_cands[g_candIdx] == g_namedCls[g_namedPick];
     if (espOn && !g_locked && !pinned && !g_manual && g_cands_ready && !g_cands.empty()) {
         double now = CFAbsoluteTimeGetCurrent();
-        if (now - g_candSince > 2.0) {
+        if (now - g_candSince > 1.5) {
             int nxt = g_candIdx + 1;
             if (nxt >= (int)g_cands.size()) { nxt = 0; g_rounds++; }
             set_candidate(nxt);
@@ -1001,9 +1003,7 @@ static double g_touchT0 = 0;
     }
 
     if (!pref("TIFFANY_esp_enable", false)) return;
-    // don't draw stale/lobby boxes: only when locked on a moving (in-battle) class
-    if (!g_locked) return;
-    if (!g_manual && !g_confident && (CFAbsoluteTimeGetCurrent() - g_lastMoveTime) > 2.5) return;
+    // ESP ON => always draw whatever is visible for the selected class (no lock gating)
     bool box = pref("TIFFANY_esp_box", true);
     bool nm  = pref("TIFFANY_esp_name", true);
     bool hp  = pref("TIFFANY_esp_health", true);
