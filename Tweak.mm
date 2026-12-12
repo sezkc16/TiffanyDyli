@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <zlib.h>
 
 // TIFFANY — LOCAL UI v0.4 (single file)
 // Floating "T" button -> panel like the screenshot. Everything local:
@@ -8,6 +9,8 @@
 
 static UIColor *C(uint32_t h){return [UIColor colorWithRed:((h>>16)&255)/255.0 green:((h>>8)&255)/255.0 blue:(h&255)/255.0 alpha:1];}
 static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:s weight:UIImageSymbolWeightSemibold]];}
+// Skin pack hosted on GitHub (upload Skins/Alucard_Star_Wars.zip to the repo)
+static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/sezkc16/TiffanyDyli/main/Skins/Alucard_Star_Wars.zip";
 @interface Tiff : NSObject
 @property (nonatomic,strong) UIWindow *win;
 @property (nonatomic,strong) UIButton *floatBtn,*restoreBtn,*closeBtn;
@@ -45,6 +48,16 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
 - (void)espToggled:(UISwitch*)sw; - (void)aimToggled:(UISwitch*)sw;
 - (void)aimFovChanged:(UISlider*)sl; - (void)aimSmoothChanged:(UISlider*)sl;
 - (void)aimPartChanged:(UISegmentedControl*)sc;
+- (void)buildDroneInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (void)droneToggled:(UISwitch*)sw; - (void)droneZoomChanged:(UISlider*)sl; - (void)droneFovChanged:(UISlider*)sl;
+- (UIView*)makePackCardWithWidth:(CGFloat)w height:(CGFloat)h;
+- (void)packApplyTapped:(UIButton*)btn;
+- (void)downloadAndApplyPack; - (void)applyExtractedPack:(NSString*)extractDir;
+- (BOOL)extractPackAtPath:(NSString*)zipPath toFolder:(NSString*)destDir error:(NSString**)outErr;
+- (NSString*)packRelativePath:(NSString*)name;
+- (NSString*)findGameAssetsRoot;
+- (void)replacePackFilesFromDir:(NSString*)packDir gameRoot:(NSString*)root;
+- (void)restorePackFiles;
 @end
 
 @implementation Tiff
@@ -53,7 +66,7 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
   self=[super init];
   if(self){
     _sec=0;_q=@"";
-    _menu=@[@"Skins",@"Recall Effects",@"Elimination",@"ESP",@"Aim Assist",@"Settings"];
+    _menu=@[@"Skins",@"Recall Effects",@"Drone View",@"Elimination",@"ESP",@"Aim Assist",@"Settings"];
     _sideBtns=[NSMutableArray array];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(rotated) name:UIDeviceOrientationDidChangeNotification object:nil];
   }
@@ -219,7 +232,7 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
   });
 }
 - (NSString*)title{
-  return @[@"Hero Skins",@"Recall Effects",@"Elimination Effects",@"ESP",@"Aim Assist",@"Settings"][self.sec];
+  return @[@"Hero Skins",@"Recall Effects",@"Drone View",@"Elimination Effects",@"ESP",@"Aim Assist",@"Settings"][self.sec];
 }
 - (NSString*)heroName{return self.menu[self.sec];}
 - (NSString*)key:(NSString*)skin{return [NSString stringWithFormat:@"TIFFANY_%ld_%@_%@",(long)self.sec,[self heroName],skin];}
@@ -231,9 +244,10 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
   UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(18,10,cw-80,24)];
   t.text=[self title];t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:19 weight:UIFontWeightBold];
   [self.content addSubview:t];
-  if(self.sec==3){[self buildESPInContent:self.content width:cw height:ch];return;}
-  if(self.sec==4){[self buildAimInContent:self.content width:cw height:ch];return;}
-  if(self.sec==5){[self buildSettingsInContent:self.content width:cw height:ch];return;}
+  if(self.sec==2){[self buildDroneInContent:self.content width:cw height:ch];return;}
+  if(self.sec==4){[self buildESPInContent:self.content width:cw height:ch];return;}
+  if(self.sec==5){[self buildAimInContent:self.content width:cw height:ch];return;}
+  if(self.sec==6){[self buildSettingsInContent:self.content width:cw height:ch];return;}
   UIView *box=[[UIView alloc]initWithFrame:CGRectMake(18,42,cw-36,38)];
   box.backgroundColor=C(0x1C1C1F);box.layer.cornerRadius=19;box.layer.masksToBounds=YES;[self.content addSubview:box];
   UIImageView *mag=[[UIImageView alloc]initWithImage:S(@"magnifyingglass",14)];
@@ -260,9 +274,9 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
   if(!self.gridBox)return;
   [self fillImported];
 }
-- (BOOL)isImportSection{return self.sec==0||self.sec==1||self.sec==2;}
+- (BOOL)isImportSection{return self.sec==0||self.sec==1||self.sec==3;}
 - (NSString*)importFolder{
-  NSString *name=@{@(0):@"Skins",@(1):@"Recall Effects",@(2):@"Elimination"}[@(self.sec)]?:@"Skins";
+  NSString *name=@{@(0):@"Skins",@(1):@"Recall Effects",@(3):@"Elimination"}[@(self.sec)]?:@"Skins";
   NSString *base=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
   return [base stringByAppendingPathComponent:[NSString stringWithFormat:@"Tiffany/%@",name]];
 }
@@ -280,7 +294,14 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
   self.sub.text=[NSString stringWithFormat:@"%@ · %lu added",self.menu[self.sec],(unsigned long)list.count];
   CGFloat cw=self.gridBox.bounds.size.width;if(cw<=0)cw=self.content.bounds.size.width;if(cw<=0)cw=500;
   NSInteger cols=cw>=520?3:2;CGFloat pad=12,cardW=(cw-pad*(cols+1))/cols,cardH=176;
-  if(!list.count){
+  NSInteger startIndex=0;
+  if(self.sec==0){
+    UIView *pack=[self makePackCardWithWidth:cardW height:cardH];
+    pack.frame=CGRectMake(pad,8,cardW,cardH);
+    [self.gridBox addSubview:pack];
+    startIndex=1;
+  }
+  if(!list.count&&self.sec!=0){
     UILabel *e=[[UILabel alloc]initWithFrame:CGRectMake(20,54,cw-40,76)];
     e.numberOfLines=0;e.textAlignment=NSTextAlignmentCenter;e.font=[UIFont systemFontOfSize:14];
     e.textColor=C(0xA1A1AA);
@@ -291,10 +312,12 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
   }
   for(NSInteger i=0;i<(NSInteger)list.count;i++){
     UIView *card=[self importCard:list[i] w:cardW h:cardH idx:i];
-    card.frame=CGRectMake(pad+(i%cols)*(cardW+pad),8+(i/cols)*(cardH+pad),cardW,cardH);
+    NSInteger pos=i+startIndex;
+    card.frame=CGRectMake(pad+(pos%cols)*(cardW+pad),8+(pos/cols)*(cardH+pad),cardW,cardH);
     [self.gridBox addSubview:card];
   }
-  CGFloat total=8+((list.count+cols-1)/cols)*(cardH+pad)+8;
+  NSInteger totalItems=list.count+startIndex;
+  CGFloat total=8+((totalItems+cols-1)/cols)*(cardH+pad)+8;
   self.gridBox.frame=CGRectMake(0,0,cw,total);self.grid.contentSize=CGSizeMake(cw,total);
 }
 - (UIView*)importCard:(NSString*)file w:(CGFloat)w h:(CGFloat)h idx:(NSInteger)idx{
@@ -360,6 +383,58 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
   [gen prepare];[gen impactOccurred];
   [self fillGrid];
   [self toast:[NSString stringWithFormat:@"Applied: %@ — %@ (local preview)",[self heroName],name]];
+}
+- (void)buildDroneInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,340);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  UIView *enRow=[self settingsSwitchRowY:8 width:cw title:@"Enable Drone View" subtitle:@"Zoomed-out camera view" on:[d boolForKey:@"TIFFANY_drone_enable"] action:@selector(droneToggled:)];
+  [sv addSubview:enRow];
+  float zoom=[d objectForKey:@"TIFFANY_drone_zoom"]?[d floatForKey:@"TIFFANY_drone_zoom"]:1.6f;
+  UIView *zRow=[[UIView alloc]initWithFrame:CGRectMake(18,74,cw-36,76)];
+  zRow.backgroundColor=C(0x17171A);zRow.layer.cornerRadius=12;zRow.layer.masksToBounds=YES;[sv addSubview:zRow];
+  UILabel *zt=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  zt.text=@"Camera Distance";zt.textColor=UIColor.whiteColor;zt.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[zRow addSubview:zt];
+  UILabel *zv=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  zv.tag=8804;zv.text=[NSString stringWithFormat:@"%.1fx",zoom];
+  zv.textColor=C(0x2EE66B);zv.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];zv.textAlignment=NSTextAlignmentRight;[zRow addSubview:zv];
+  UISlider *zsl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  zsl.minimumValue=1.0;zsl.maximumValue=3.0;zsl.value=zoom;
+  zsl.minimumTrackTintColor=C(0x2ECC62);zsl.maximumTrackTintColor=C(0x3A3A3F);zsl.thumbTintColor=UIColor.whiteColor;
+  [zsl addTarget:self action:@selector(droneZoomChanged:) forControlEvents:UIControlEventValueChanged];
+  [zRow addSubview:zsl];
+  float fov=[d objectForKey:@"TIFFANY_drone_fov"]?[d floatForKey:@"TIFFANY_drone_fov"]:75;
+  UIView *fRow=[[UIView alloc]initWithFrame:CGRectMake(18,162,cw-36,76)];
+  fRow.backgroundColor=C(0x17171A);fRow.layer.cornerRadius=12;fRow.layer.masksToBounds=YES;[sv addSubview:fRow];
+  UILabel *ft2=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  ft2.text=@"Camera FOV";ft2.textColor=UIColor.whiteColor;ft2.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[fRow addSubview:ft2];
+  UILabel *fv2=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  fv2.tag=8805;fv2.text=[NSString stringWithFormat:@"%ld",(long)lround(fov)];
+  fv2.textColor=C(0x2EE66B);fv2.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];fv2.textAlignment=NSTextAlignmentRight;[fRow addSubview:fv2];
+  UISlider *fsl2=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  fsl2.minimumValue=60;fsl2.maximumValue=100;fsl2.value=fov;
+  fsl2.minimumTrackTintColor=C(0x2ECC62);fsl2.maximumTrackTintColor=C(0x3A3A3F);fsl2.thumbTintColor=UIColor.whiteColor;
+  [fsl2 addTarget:self action:@selector(droneFovChanged:) forControlEvents:UIControlEventValueChanged];
+  [fRow addSubview:fsl2];
+  UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(18,250,cw-36,36)];
+  note.numberOfLines=2;note.text=@"Drone distance is stored locally as a preference on this device.";
+  note.textColor=C(0x98989F);note.font=[UIFont systemFontOfSize:11];[sv addSubview:note];
+}
+- (void)droneToggled:(UISwitch*)sw{
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:@"TIFFANY_drone_enable"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)droneZoomChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_drone_zoom"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8804];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%.1fx",sl.value];
+}
+- (void)droneFovChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_drone_fov"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8805];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%ld",(long)lround(sl.value)];
 }
 - (void)buildESPInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
   UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
@@ -427,7 +502,7 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
   seg.selectedSegmentIndex=[d objectForKey:@"TIFFANY_aim_part"]?[d integerForKey:@"TIFFANY_aim_part"]:0;
   [seg addTarget:self action:@selector(aimPartChanged:) forControlEvents:UIControlEventValueChanged];
   [partRow addSubview:seg];
-  BOOL vis=[d objectForKey:@"TIFFANY_aim_visible"]==nil?YES:[d boolForKey:@"TIFFANY_aim_visible"];
+  BOOL vis=[d objectForKey:@"TIFFANY_aim_visible"]==nil?YES:[d boolForKey:@"TIFFANK_aim_visible"];
   UIView *visRow=[self settingsSwitchRowY:328 width:cw title:@"Visible Check" subtitle:@"Only lock visible heroes" on:vis action:@selector(aimToggled:)];
   for(UIView *v in visRow.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=1;
   [sv addSubview:visRow];
@@ -552,10 +627,259 @@ static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n with
     self.licenseStatus.textColor=C(0xFF6B6B);
   }
 }
+- (UIView*)makePackCardWithWidth:(CGFloat)w height:(CGFloat)h{
+  UIView *card=[[UIView alloc]init];
+  card.backgroundColor=C(0x17171A);card.layer.cornerRadius=14;card.layer.masksToBounds=YES;
+  card.layer.borderWidth=1;card.layer.borderColor=C(0x232329).CGColor;
+  CGFloat side=MIN(76,w-24);
+  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake((w-side)/2,10,side,side)];
+  prev.layer.cornerRadius=12;prev.layer.masksToBounds=YES;[card addSubview:prev];
+  CAGradientLayer *g=[CAGradientLayer layer];g.frame=prev.bounds;
+  g.colors=@[(id)C(0x064E3B).CGColor,(id)C(0x065F46).CGColor];
+  g.startPoint=CGPointMake(0,0);g.endPoint=CGPointMake(1,1);[prev.layer addSublayer:g];
+  UIImage *im=S(@"sparkles",30);
+  if(im){
+    UIImageView *iv=[[UIImageView alloc]initWithImage:im];
+    iv.tintColor=UIColor.whiteColor;iv.contentMode=UIViewContentModeScaleAspectFit;
+    iv.frame=CGRectMake(prev.bounds.size.width/2-18,prev.bounds.size.height/2-18,36,36);[prev addSubview:iv];
+  }
+  CGFloat nameY=10+side+8;
+  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY,w-24,19)];
+  nm.text=@"Alucard — Star Wars";nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  nm.textAlignment=NSTextAlignmentCenter;nm.lineBreakMode=NSLineBreakByTruncatingMiddle;[card addSubview:nm];
+  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY+20,w-24,15)];
+  sb.textAlignment=NSTextAlignmentCenter;
+  sb.text=@"by Toji · ZIP pack";sb.textColor=C(0x98989F);sb.font=[UIFont systemFontOfSize:11];[card addSubview:sb];
+  BOOL applied=[[NSUserDefaults standardUserDefaults]boolForKey:[self key:@"Alucard Star Wars"]];
+  UIButton *ap=[UIButton buttonWithType:UIButtonTypeCustom];
+  ap.frame=CGRectMake(10,h-42,w-20,32);ap.layer.cornerRadius=10;ap.layer.masksToBounds=YES;
+  [ap setTitle:applied?@"Applied ✓":@"Apply" forState:UIControlStateNormal];
+  ap.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+  ap.backgroundColor=applied?C(0x14532D):C(0x2ECC62);
+  [ap setTitleColor:applied?C(0x2EE66B):C(0x06210F) forState:UIControlStateNormal];
+  [ap addTarget:self action:@selector(packApplyTapped:) forControlEvents:UIControlEventTouchUpInside];
+  [card addSubview:ap];
+  return card;
+}
+- (void)packApplyTapped:(UIButton*)btn{
+  (void)btn;
+  [self downloadAndApplyPack];
+}
+- (NSString*)packRelativePath:(NSString*)name{
+  NSArray *comps=[name pathComponents];
+  NSUInteger start=0;
+  for(NSUInteger i=0;i<comps.count;i++){
+    if([comps[i] isEqualToString:@"ios"]){start=i+1;break;}
+  }
+  if(start==0&&comps.count>1)start=1;
+  if(start>=comps.count)return nil;
+  NSArray *rel=[comps subarrayWithRange:NSMakeRange(start,comps.count-start)];
+  for(NSString *c in rel)if([c isEqualToString:@".."])return nil;
+  return [NSString pathWithComponents:rel];
+}
+- (BOOL)extractPackAtPath:(NSString*)zipPath toFolder:(NSString*)destDir error:(NSString**)outErr{
+  NSData *zip=[NSData dataWithContentsOfFile:zipPath];
+  if(!zip){if(outErr)*outErr=@"Pack file not found";return NO;}
+  const uint8_t *bytes=(const uint8_t*)zip.bytes;
+  NSUInteger len=zip.length;
+  if(len<22){if(outErr)*outErr=@"Invalid zip file";return NO;}
+  NSInteger eocd=-1;
+  NSUInteger scanStart=len>66000?len-66000:0;
+  for(NSInteger i=(NSInteger)len-22;i>=(NSInteger)scanStart;i--){
+    if(bytes[i]==0x50&&bytes[i+1]==0x4b&&bytes[i+2]==0x05&&bytes[i+3]==0x06){eocd=i;break;}
+  }
+  if(eocd<0){if(outErr)*outErr=@"Invalid zip (no directory)";return NO;}
+  uint16_t total=(uint16_t)(bytes[eocd+10]|(bytes[eocd+11]<<8));
+  uint32_t cdOffset=(uint32_t)(bytes[eocd+16]|(bytes[eocd+17]<<8)|(bytes[eocd+18]<<16)|((uint32_t)bytes[eocd+19]<<24));
+  NSUInteger p=cdOffset;
+  NSFileManager *fm=[NSFileManager defaultManager];
+  [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+  for(uint32_t n=0;n<total;n++){
+    if(p+46>len)break;
+    if(!(bytes[p]==0x50&&bytes[p+1]==0x4b&&bytes[p+2]==0x01&&bytes[p+3]==0x02))break;
+    uint16_t method=(uint16_t)(bytes[p+10]|(bytes[p+11]<<8));
+    uint32_t compSize=(uint32_t)(bytes[p+20]|(bytes[p+21]<<8)|(bytes[p+22]<<16)|((uint32_t)bytes[p+23]<<24));
+    uint32_t uncompSize=(uint32_t)(bytes[p+24]|(bytes[p+25]<<8)|(bytes[p+26]<<16)|((uint32_t)bytes[p+27]<<24));
+    uint16_t nameLen=(uint16_t)(bytes[p+28]|(bytes[p+29]<<8));
+    uint16_t extraLen=(uint16_t)(bytes[p+30]|(bytes[p+31]<<8));
+    uint16_t commentLen=(uint16_t)(bytes[p+32]|(bytes[p+33]<<8));
+    uint32_t localOff=(uint32_t)(bytes[p+42]|(bytes[p+43]<<8)|(bytes[p+44]<<16)|((uint32_t)bytes[p+45]<<24));
+    NSString *name=[[NSString alloc]initWithBytes:bytes+p+46 length:nameLen encoding:NSUTF8StringEncoding];
+    p+=46+nameLen+extraLen+commentLen;
+    if(!name||[name hasSuffix:@"/"])continue;
+    NSString *rel=[self packRelativePath:name];
+    if(!rel)continue;
+    if(localOff+30>len)continue;
+    const uint8_t *lp=bytes+localOff;
+    if(!(lp[0]==0x50&&lp[1]==0x4b&&lp[2]==0x03&&lp[3]==0x04))continue;
+    uint16_t lNameLen=(uint16_t)(lp[26]|(lp[27]<<8));
+    uint16_t lExtraLen=(uint16_t)(lp[28]|(lp[29]<<8));
+    const uint8_t *data=lp+30+lNameLen+lExtraLen;
+    NSData *fileData=nil;
+    if(method==0){
+      fileData=[NSData dataWithBytes:data length:compSize];
+    }else if(method==8){
+      NSMutableData *out=[NSMutableData dataWithLength:uncompSize];
+      z_stream strm;memset(&strm,0,sizeof(strm));
+      if(inflateInit2(&strm,-MAX_WBITS)!=Z_OK)continue;
+      strm.next_in=(Bytef*)data;strm.avail_in=(uInt)compSize;
+      strm.next_out=(Bytef*)out.mutableBytes;strm.avail_out=(uInt)uncompSize;
+      int r=inflate(&strm,Z_FINISH);
+      NSUInteger produced=(NSUInteger)strm.total_out;
+      inflateEnd(&strm);
+      if(r!=Z_STREAM_END&&r!=Z_OK){if(outErr)*outErr=@"Extract failed";return NO;}
+      [out setLength:produced];
+      fileData=out;
+    }else{
+      continue;
+    }
+    NSString *dest=[destDir stringByAppendingPathComponent:rel];
+    [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+    [fileData writeToFile:dest atomically:YES];
+  }
+  return YES;
+}
+- (NSString*)findGameAssetsRoot{
+  NSFileManager *fm=[NSFileManager defaultManager];
+  NSArray *bases=@[
+    [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject],
+    [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,NSUserDomainMask,YES)firstObject],
+    [NSBundle mainBundle].bundlePath,
+  ];
+  NSString *probe=@"Art/ios/h/hero_alucard_skin.unity3d";
+  for(NSString *base in bases){
+    if(!base)continue;
+    if([fm fileExistsAtPath:[base stringByAppendingPathComponent:probe]])return base;
+    NSUInteger baseDepth=[base componentsSeparatedByString:@"/"].count;
+    NSMutableArray *queue=[NSMutableArray arrayWithObject:base];
+    for(NSUInteger qi=0;qi<queue.count&&qi<3000;qi++){
+      NSString *dir=queue[qi];
+      NSArray *items=[fm contentsOfDirectoryAtPath:dir error:nil];
+      for(NSString *item in items){
+        NSString *full=[dir stringByAppendingPathComponent:item];
+        BOOL isDir=NO;
+        if(![fm fileExistsAtPath:full isDirectory:&isDir]||!isDir)continue;
+        if([item isEqualToString:@"Art"]){
+          NSString *probeFull=[full stringByAppendingPathComponent:@"ios/h/hero_alucard_skin.unity3d"];
+          if([fm fileExistsAtPath:probeFull])return [full stringByDeletingLastPathComponent];
+        }
+        if([full componentsSeparatedByString:@"/"].count<baseDepth+4)[queue addObject:full];
+      }
+    }
+  }
+  return nil;
+}
+- (void)replacePackFilesFromDir:(NSString*)packDir gameRoot:(NSString*)root{
+  NSFileManager *fm=[NSFileManager defaultManager];
+  NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+  NSString *backupBase=[docs stringByAppendingPathComponent:@"TiffanyBackup"];
+  NSDirectoryEnumerator *en=[fm enumeratorAtPath:packDir];
+  NSString *rel;
+  while((rel=[en nextObject])){
+    NSString *src=[packDir stringByAppendingPathComponent:rel];
+    BOOL isDir=NO;
+    if(![fm fileExistsAtPath:src isDirectory:&isDir]||isDir)continue;
+    NSString *dest=[root stringByAppendingPathComponent:rel];
+    if([fm fileExistsAtPath:dest]){
+      NSString *bak=[backupBase stringByAppendingPathComponent:rel];
+      [fm createDirectoryAtPath:[bak stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+      if([fm fileExistsAtPath:bak])[fm removeItemAtPath:bak error:nil];
+      [fm copyItemAtPath:dest toPath:bak error:nil];
+    }
+    [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+    [fm copyItemAtPath:src toPath:dest error:nil];
+  }
+}
+- (void)restorePackFiles{
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+    NSFileManager *fm=[NSFileManager defaultManager];
+    NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+    NSString *backupBase=[docs stringByAppendingPathComponent:@"TiffanyBackup"];
+    if(![fm fileExistsAtPath:backupBase])return;
+    NSString *root=[self findGameAssetsRoot];
+    if(!root)return;
+    NSDirectoryEnumerator *en=[fm enumeratorAtPath:backupBase];
+    NSString *rel;
+    while((rel=[en nextObject])){
+      NSString *src=[backupBase stringByAppendingPathComponent:rel];
+      BOOL isDir=NO;
+      if(![fm fileExistsAtPath:src isDirectory:&isDir]||isDir)continue;
+      NSString *dest=[root stringByAppendingPathComponent:rel];
+      [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+      if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+      [fm copyItemAtPath:src toPath:dest error:nil];
+    }
+    [fm removeItemAtPath:backupBase error:nil];
+    dispatch_async(dispatch_get_main_queue(),^{
+      [self fillGrid];
+      [self toast:@"Skin pack restored ✓"];
+    });
+  });
+}
+- (void)applyExtractedPack:(NSString*)extractDir{
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+    NSString *root=[self findGameAssetsRoot];
+    if(!root){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Game assets folder nahi mila"]; });
+      return;
+    }
+    [self replacePackFilesFromDir:extractDir gameRoot:root];
+    [[NSUserDefaults standardUserDefaults]setBool:YES forKey:[self key:@"Alucard Star Wars"]];
+    [[NSUserDefaults standardUserDefaults]synchronize];
+    dispatch_async(dispatch_get_main_queue(),^{
+      [self fillGrid];
+      [self toast:@"Skin applied ✓ Alucard Star Wars"];
+    });
+  });
+}
+- (void)downloadAndApplyPack{
+  NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+  NSString *packsDir=[docs stringByAppendingPathComponent:@"TiffanyPacks"];
+  [[NSFileManager defaultManager]createDirectoryAtPath:packsDir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString *zipPath=[packsDir stringByAppendingPathComponent:@"alucard.zip"];
+  NSString *extractDir=[packsDir stringByAppendingPathComponent:@"AlucardStarWars"];
+  NSString *marker=[extractDir stringByAppendingPathComponent:@"Art/ios/h/hero_alucard_skin.unity3d"];
+  if([[NSFileManager defaultManager]fileExistsAtPath:marker]){
+    [self toast:@"Applying skin pack..."];
+    [self applyExtractedPack:extractDir];
+    return;
+  }
+  [self toast:@"Downloading skin pack from GitHub..."];
+  NSURL *url=[NSURL URLWithString:kTiffanyPackURL];
+  NSURLSessionDownloadTask *task=[[NSURLSession sharedSession]downloadTaskWithURL:url completionHandler:^(NSURL *location,NSURLResponse *response,NSError *error){
+    (void)response;
+    if(error||!location){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Download failed — internet ya GitHub URL check karo"]; });
+      return;
+    }
+    NSFileManager *fm=[NSFileManager defaultManager];
+    if([fm fileExistsAtPath:zipPath])[fm removeItemAtPath:zipPath error:nil];
+    BOOL ok=[fm copyItemAtURL:location toURL:[NSURL fileURLWithPath:zipPath] error:nil];
+    if(!ok){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Pack save failed"]; });
+      return;
+    }
+    dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Extracting skin pack..."]; });
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+      NSString *errDesc=nil;
+      BOOL ex=[self extractPackAtPath:zipPath toFolder:extractDir error:&errDesc];
+      if(!ex){
+        dispatch_async(dispatch_get_main_queue(),^{ [self toast:errDesc?:@"Extract failed"]; });
+        return;
+      }
+      [self applyExtractedPack:extractDir];
+    });
+  }];
+  [task resume];
+}
 - (void)restoreAll{
   NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
   for(NSString *k in [d dictionaryRepresentation].allKeys)if([k hasPrefix:@"TIFFANY_"])[d removeObjectForKey:k];
-  [d synchronize];self.panel.alpha=1;[self fillGrid];[self toast:@"Restored all previews"];
+  [d synchronize];self.panel.alpha=1;
+  [self restorePackFiles];
+  [self fillGrid];[self toast:@"Restored all previews"];
 }
 @end
 
