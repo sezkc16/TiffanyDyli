@@ -148,6 +148,7 @@ static int g_namedPickRank = -1;
 // unit classes found by their FIELDS (hp) - works even when every hero has its own class
 static std::vector<IL2Class*> g_unitClasses;
 static std::map<IL2Class*, uintptr_t> g_hpOff;
+static std::vector<IL2Class*> g_rendCls;   // view/renderer classes (hero models)
 
 static std::string g_stage = "boot";
 static std::vector<std::string> g_diag;
@@ -537,6 +538,27 @@ static void discover(void) {
         for (size_t i = 0; i < u.size() && i < 6; ++i) g_unitClasses.push_back(u[i].second);
         dlog("unit classes: %zu", g_unitClasses.size());
     }
+
+    // VIEW classes: the models that put a hero on screen (skinned mesh / animator / *View)
+    {
+        g_rendCls.clear();
+        for (auto& e : hist) {
+            std::string nm = lower(cname(e.first));
+            bool hit = nm.find("skinned") != std::string::npos ||
+                       nm.find("skinmesh") != std::string::npos ||
+                       nm.find("animator") != std::string::npos ||
+                       nm.find("unitview") != std::string::npos ||
+                       nm.find("heroview") != std::string::npos ||
+                       nm.find("roleview") != std::string::npos ||
+                       nm.find("actorview") != std::string::npos ||
+                       nm.find("charaview") != std::string::npos;
+            if (!hit) continue;
+            if (e.second < 1 || e.second > 80) continue;
+            g_rendCls.push_back(e.first);
+            if (g_rendCls.size() >= 6) break;
+        }
+        dlog("view classes: %zu", g_rendCls.size());
+    }
     for (auto& e : hist) {
         std::string nm = cname(e.first);
         int r0 = name_rank(nm);
@@ -656,6 +678,8 @@ static bool g_camok = false;
 static bool g_cmUnits = true;
 static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
 static int g_childUnits = 0;      // units found through the transform hierarchy (enemies included)
+static int g_strat = 0;           // which strategy is working (sticky = no jumping boxes)
+static double g_stratT = 0;
 static int g_scrW = 0, g_scrH = 0;
 static CGFloat g_scale = 2;
 
@@ -1087,6 +1111,227 @@ static int moving_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     return added;
 }
 
+// Strategy 6 (BEST): the class FAMILY of our own hero.
+// Every hero class in this game derives from the same base class. We group all live objects by
+// their ancestor at level L and keep the group that
+//    * has 2..30 objects
+//    * contains one object AT OUR OWN POSITION (anchor)  <- proves it is the unit/hero family
+//    * those objects are spread over the map
+// Only class pointers are remembered (they live as long as the app) - no object pointer is ever
+// cached, so the game cannot crash from this.
+static IL2Class* g_grpBase = nullptr;
+static int        g_grpLvl  = 0;
+static double     g_grpT    = 0;
+static std::map<IL2Class*, unsigned char> g_grpMemo;
+static std::string g_grpName = "-";
+
+static IL2Class* cls_up(IL2Class* k, int lvl) {
+    IL2Class* c = k;
+    for (int i = 0; i < lvl; ++i) {
+        if (!c || !P_parent) return nullptr;
+        c = P_parent(c);
+    }
+    return c;
+}
+
+static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
+                       std::vector<GHero>& out, int sw, int sh) {
+    if (!cam || !M_getTr || !M_getPos || !P_parent || !P_objcls || !g_objType) return 0;
+    int cnt = 0;
+    IL2Obj* arr = find_all(g_objType, &cnt);
+    if (cnt <= 0) return 0;
+
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now - g_grpT > 20.0) {
+        g_grpT = now;
+        g_grpBase = nullptr; g_grpLvl = 0; g_grpName = "-";
+        g_grpMemo.clear();
+
+        int scan = cnt > 5000 ? 5000 : cnt;
+        std::vector<IL2Class*> kk;
+        std::vector<GVec3> pp;
+        kk.reserve(scan); pp.reserve(scan);
+        for (int i = 0; i < scan; ++i) {
+            IL2Obj* o = il2_at((IL2Array*)arr, i);
+            if (!o) continue;
+            IL2Class* k = P_objcls(o);
+            if (!k) continue;
+            IL2Obj* tr = il2_call(M_getTr, o, nullptr);
+            if (!tr) continue;
+            GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
+            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+            kk.push_back(k); pp.push_back(p);
+        }
+
+        float anchorLim = g_cmUnits ? 400.f : 4.f;
+        float spreadLim = g_cmUnits ? 200.f : 2.f;
+        for (int lvl = 1; lvl <= 6 && !g_grpBase; ++lvl) {
+            std::map<IL2Class*, std::vector<int> > g;
+            for (size_t i = 0; i < kk.size(); ++i) {
+                IL2Class* b = cls_up(kk[i], lvl);
+                if (!b) continue;
+                g[b].push_back((int)i);
+            }
+            int bestN = 0; IL2Class* bestBase = nullptr;
+            for (auto& e : g) {
+                int sz = (int)e.second.size();
+                if (sz < 2 || sz > 30) continue;
+                bool anchor = false;
+                float spread = 0.f;
+                const GVec3& p0 = pp[e.second[0]];
+                for (size_t j = 0; j < e.second.size(); ++j) {
+                    const GVec3& p = pp[e.second[j]];
+                    if (haveSelf) {
+                        float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+                        if (sqrtf(dx * dx + dy * dy + dz * dz) < anchorLim) anchor = true;
+                    }
+                    float sx = p.x - p0.x, szd = p.z - p0.z;
+                    float d = sqrtf(sx * sx + szd * szd);
+                    if (d > spread) spread = d;
+                }
+                if (!anchor) continue;
+                if (spread < spreadLim) continue;
+                if (sz > bestN) { bestN = sz; bestBase = e.first; }
+            }
+            if (bestBase) {
+                g_grpBase = bestBase; g_grpLvl = lvl;
+                g_grpName = cname(bestBase);
+            }
+        }
+        g_grpMemo.clear();
+    }
+
+    if (!g_grpBase || g_grpLvl <= 0) return 0;
+
+    float heroH   = g_cmUnits ? 180.f : 1.8f;
+    float tolSelf = g_cmUnits ? 150.f : 1.5f;
+    float maxD    = g_cmUnits ? 15000.f : 150.f;
+    int added = 0;
+    std::vector<GVec3> seen;
+    for (int i = 0; i < cnt && added < 30; ++i) {
+        IL2Obj* o = il2_at((IL2Array*)arr, i);
+        if (!o) continue;
+        IL2Class* k = P_objcls(o);
+        if (!k) continue;
+        int mem;
+        auto it = g_grpMemo.find(k);
+        if (it == g_grpMemo.end()) {
+            mem = (cls_up(k, g_grpLvl) == g_grpBase) ? 1 : 0;
+            g_grpMemo[k] = (unsigned char)mem;
+        } else mem = it->second;
+        if (!mem) continue;
+        IL2Obj* tr = il2_call(M_getTr, o, nullptr);
+        if (!tr) continue;
+        GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
+        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        bool dup = false;
+        for (size_t s = 0; s < seen.size(); ++s) {
+            float ex2 = seen[s].x - p.x, ez2 = seen[s].z - p.z;
+            if (sqrtf(ex2 * ex2 + ez2 * ez2) < tolSelf) { dup = true; break; }
+        }
+        if (dup) continue;
+        if (haveSelf) {
+            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d < tolSelf) continue;                 // that is us
+            if (d > maxD) continue;                    // other side of the map
+        }
+        seen.push_back(p);
+
+        GHero g;
+        g.feet = p;
+        g.head = GVec3{ p.x, p.y + heroH, p.z };
+        g.hp = 100.f;
+        g.name.clear();
+        float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
+        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
+        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
+        float fnx, fny, hnx, hny;
+        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+        if (okf) g_infrontCount++;
+        if (okf && okh) {
+            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
+            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                g.vis = true; g_visCount++;
+            }
+        }
+        out.push_back(g);
+        added++;
+    }
+    if (added > 0) {
+        char b[80];
+        snprintf(b, sizeof(b), "G%d L%d %s", added, g_grpLvl, g_grpName.c_str());
+        g_unitDiag = b;
+    }
+    return added;
+}
+
+// Strategy 5b: hero MODELS found by class name (skinned / animator / *View classes).
+static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
+                      std::vector<GHero>& out, int sw, int sh) {
+    if (!cam || g_rendCls.empty() || !M_getTr || !M_getPos) return 0;
+    float heroH   = g_cmUnits ? 180.f : 1.8f;
+    float tolSelf = g_cmUnits ? 150.f : 1.5f;
+    float nearY   = g_cmUnits ? 800.f : 8.f;
+    float maxXZ   = g_cmUnits ? 8000.f : 80.f;
+    int added = 0;
+    std::vector<GVec3> seen;
+    for (size_t ci = 0; ci < g_rendCls.size(); ++ci) {
+        int c = 0;
+        IL2Obj* a = find_all(type_of(g_rendCls[ci]), &c);
+        if (c <= 0) continue;
+        if (c > 60) c = 60;
+        for (int i = 0; i < c && added < 20; ++i) {
+            IL2Obj* o = il2_at((IL2Array*)a, i);
+            if (!o) continue;
+            IL2Obj* tr = il2_call(M_getTr, o, nullptr);
+            if (!tr) continue;
+            GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
+            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+            if (haveSelf) {
+                float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+                if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;      // us
+                if (fabsf(dy) > nearY) continue;
+                if (sqrtf(dx * dx + dz * dz) > maxXZ) continue;
+            }
+            bool dup = false;
+            for (size_t s = 0; s < seen.size(); ++s) {
+                float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
+                if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
+            }
+            if (dup) continue;
+            seen.push_back(p);
+
+            GHero g;
+            g.feet = p;
+            g.head = GVec3{ p.x, p.y + heroH, p.z };
+            g.hp = 100.f;
+            g.name.clear();
+            float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
+            g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
+            g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
+            float fnx, fny, hnx, hny;
+            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+            if (okf) g_infrontCount++;
+            if (okf && okh) {
+                g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
+                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                    g.vis = true; g_visCount++;
+                }
+            }
+            out.push_back(g);
+            added++;
+        }
+    }
+    if (added > 0) {
+        char b[40]; snprintf(b, sizeof(b), "V%zu u%d", g_rendCls.size(), added);
+        g_unitDiag = b;
+    }
+    return added;
+}
+
 // Strategy 5: RENDERERS. An enemy hero cannot be drawn on screen without a skinned mesh,
 // so every hero model in the scene is found through SkinnedMeshRenderer instances.
 static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
@@ -1307,11 +1552,40 @@ static void gm_frame(void) {
             haveSp = !(sp.x == 0 && sp.y == 0 && sp.z == 0);
         }
         int ex = 0;
-        if (haveSp) ex = renderer_units(cam, sp, haveSp, out, sw, sh);      // hero models (best)
-        if (ex <= 0 && haveSp) ex = moving_units(cam, sp, haveSp, out, sw, sh);   // movement
-        if (ex <= 0 && haveSp) ex = field_units(cam, sp, haveSp, out, sw, sh);    // hp field
-        if (ex <= 0) ex = named_units(cam, selfTr, out, sw, sh);            // class name
-        if (ex <= 0) ex = extra_units(cam, selfTr, out, sw, sh);            // transform chain
+        int nR = 0, nG = 0;
+        // BEST first: the hero class family (cheap, one object scan per frame).
+        if (haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh);
+        // ONE cheap fallback only - running 6 strategies per frame made the whole game stutter.
+        if (nG == 0 && haveSp) nR = renderer_units(cam, sp, haveSp, out, sw, sh);
+        ex = nG + nR;
+
+        // merge the duplicates (the same unit found by several strategies)
+        if (ex > 0) {
+            std::vector<GHero> merged;
+            float mtol = g_cmUnits ? 120.f : 1.2f;
+            for (auto& hh : out) {
+                bool dup = false;
+                for (size_t m = 0; m < merged.size(); ++m) {
+                    float dx = merged[m].feet.x - hh.feet.x, dz = merged[m].feet.z - hh.feet.z;
+                    if (sqrtf(dx * dx + dz * dz) < mtol) { dup = true; break; }
+                }
+                if (!dup) merged.push_back(hh);
+                if (merged.size() >= 60) break;
+            }
+            out.swap(merged);
+            ex = (int)out.size();
+            if (nG > 0) {
+                char b[80];
+                snprintf(b, sizeof(b), "G%d L%d %s", nG, g_grpLvl, g_grpName.c_str());
+                g_unitDiag = b;
+            } else {
+                char b[64];
+                snprintf(b, sizeof(b), "R%d (G0)", nR);
+                g_unitDiag = b;
+            }
+        }
+        if (ex > 0) g_stratT = CFAbsoluteTimeGetCurrent();
+        else if (CFAbsoluteTimeGetCurrent() - g_stratT > 3.0) g_strat = 0;
         if (ex > 0) {
             g_childUnits = ex;
             // drop the box on ourselves (the unit list contains us too)
