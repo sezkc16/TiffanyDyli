@@ -15,7 +15,7 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
             -dynamiclib -O2 -std=c++17 -fobjc-arc -fblocks \
-            -framework Foundation -framework UIKit -framework QuartzCore \
+            -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
             Tweak.mm -o Tiffany.dylib
           codesign -s - --force Tiffany.dylib
           ls -lh Tiffany.dylib
