@@ -107,9 +107,10 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
   if(!self.panel) return;
   CGFloat sw = self.win.bounds.size.width;
   CGFloat sh = self.win.bounds.size.height;
-  CGFloat pw = MIN(sw - 16, 880);
-  CGFloat ph = MIN(sh - 16, 540);
-  if(ph < 420) ph = sh - 16;
+  CGFloat pw = MIN(sw * 0.82, 780);
+  CGFloat ph = MIN(sh * 0.78, 500);
+  if(pw < 300) pw = sw - 16;
+  if(ph < 280) ph = sh - 16;
   CGFloat sideW = [self sideW];
   self.panel.frame = CGRectMake((sw - pw) / 2, (sh - ph) / 2, pw, ph);
   self.side.frame = CGRectMake(0, 0, sideW, ph);
@@ -223,22 +224,22 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
   self.chips=nil;self.grid=nil;self.gridBox=nil;self.search=nil;self.sub=nil;
   CGFloat cw=self.content.bounds.size.width,ch=self.content.bounds.size.height;
   if(cw<=0){cw=self.panel.bounds.size.width-[self sideW];ch=self.panel.bounds.size.height;}
-  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(18,12,cw-80,26)];
-  t.text=[self title];t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(18,10,cw-80,24)];
+  t.text=[self title];t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:19 weight:UIFontWeightBold];
   [self.content addSubview:t];
-  UIView *box=[[UIView alloc]initWithFrame:CGRectMake(18,46,cw-36,40)];
-  box.backgroundColor=C(0x1C1C1F);box.layer.cornerRadius=20;box.layer.masksToBounds=YES;[self.content addSubview:box];
+  UIView *box=[[UIView alloc]initWithFrame:CGRectMake(18,42,cw-36,38)];
+  box.backgroundColor=C(0x1C1C1F);box.layer.cornerRadius=19;box.layer.masksToBounds=YES;[self.content addSubview:box];
   UIImageView *mag=[[UIImageView alloc]initWithImage:S(@"magnifyingglass",14)];
-  mag.tintColor=C(0x98989F);mag.frame=CGRectMake(14,12,16,16);[box addSubview:mag];
-  UITextField *f=[[UITextField alloc]initWithFrame:CGRectMake(38,3,cw-90,34)];
+  mag.tintColor=C(0x98989F);mag.frame=CGRectMake(14,11,16,16);[box addSubview:mag];
+  UITextField *f=[[UITextField alloc]initWithFrame:CGRectMake(38,2,cw-90,32)];
   f.text=self.q;f.textColor=UIColor.whiteColor;f.font=[UIFont systemFontOfSize:15];f.tintColor=C(0x2EE66B);
   f.clearButtonMode=UITextFieldViewModeWhileEditing;
   f.attributedPlaceholder=[[NSAttributedString alloc]initWithString:@"Search hero or skin..." attributes:@{NSForegroundColorAttributeName:C(0x98989F)}];
   [f addTarget:self action:@selector(searchChanged:) forControlEvents:UIControlEventEditingChanged];
   [box addSubview:f];self.search=f;
-  CGFloat gridY=122;
+  CGFloat gridY=108;
   if(self.sec==0){
-    UIScrollView *cs=[[UIScrollView alloc]initWithFrame:CGRectMake(18,94,cw-36,36)];
+    UIScrollView *cs=[[UIScrollView alloc]initWithFrame:CGRectMake(18,86,cw-36,34)];
     cs.showsHorizontalScrollIndicator=NO;[self.content addSubview:cs];self.chips=cs;
     CGFloat x=0;
     for(NSInteger i=0;i<(NSInteger)self.heroes.count;i++){
@@ -246,7 +247,7 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
       CGSize ts=[n sizeWithAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]}];
       CGFloat w=ts.width+30;
       UIButton *c=[UIButton buttonWithType:UIButtonTypeCustom];
-      c.frame=CGRectMake(x,1,w,32);c.tag=i;c.layer.cornerRadius=10;c.layer.masksToBounds=YES;
+      c.frame=CGRectMake(x,1,w,30);c.tag=i;c.layer.cornerRadius=9;c.layer.masksToBounds=YES;
       [c setTitle:n forState:UIControlStateNormal];
       c.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
       BOOL sel=(i==self.hero);
@@ -255,10 +256,10 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
       [c addTarget:self action:@selector(chipTap:) forControlEvents:UIControlEventTouchUpInside];
       [cs addSubview:c];x+=w+8;
     }
-    cs.contentSize=CGSizeMake(MAX(x,cw-36),36);
-    gridY=160;
+    cs.contentSize=CGSizeMake(MAX(x,cw-36),34);
+    gridY=144;
   }
-  UILabel *sub=[[UILabel alloc]initWithFrame:CGRectMake(18,gridY-24,cw-36,18)];
+  UILabel *sub=[[UILabel alloc]initWithFrame:CGRectMake(18,gridY-22,cw-36,18)];
   sub.textColor=C(0xA1A1AA);sub.font=[UIFont systemFontOfSize:12];[self.content addSubview:sub];self.sub=sub;
   UIScrollView *gs=[[UIScrollView alloc]initWithFrame:CGRectMake(0,gridY,cw,ch-gridY-10)];
   gs.showsVerticalScrollIndicator=NO;[self.content addSubview:gs];self.grid=gs;
@@ -292,7 +293,7 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
   self.sub.text=self.sec==0?[NSString stringWithFormat:@"%@ · %lu demo previews",[self heroName],(unsigned long)list.count]
                             :[NSString stringWithFormat:@"%@ · local previews",self.menu[self.sec]];
   CGFloat cw=self.gridBox.bounds.size.width;if(cw<=0)cw=self.content.bounds.size.width;if(cw<=0)cw=500;
-  NSInteger cols=cw>=520?3:2;CGFloat pad=12,cardW=(cw-pad*(cols+1))/cols,cardH=182;
+  NSInteger cols=cw>=520?3:2;CGFloat pad=12,cardW=(cw-pad*(cols+1))/cols,cardH=176;
   if(!list.count){
     UILabel *e=[[UILabel alloc]initWithFrame:CGRectMake(20,40,cw-40,60)];
     e.text=@"No previews match your search.";e.textColor=C(0xA1A1AA);e.font=[UIFont systemFontOfSize:15];e.textAlignment=NSTextAlignmentCenter;
@@ -310,27 +311,30 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
   UIView *card=[[UIView alloc]init];
   card.backgroundColor=C(0x17171A);card.layer.cornerRadius=14;card.layer.masksToBounds=YES;
   card.layer.borderWidth=1;card.layer.borderColor=C(0x232329).CGColor;
-  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake(8,8,w-16,76)];
-  prev.layer.cornerRadius=10;prev.layer.masksToBounds=YES;[card addSubview:prev];
+  CGFloat side=MIN(76,w-24);
+  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake((w-side)/2,10,side,side)];
+  prev.layer.cornerRadius=12;prev.layer.masksToBounds=YES;[card addSubview:prev];
   CAGradientLayer *g=[CAGradientLayer layer];g.frame=prev.bounds;
   g.colors=@[(id)C([skin[@"a"]unsignedIntValue]).CGColor,(id)C([skin[@"b"]unsignedIntValue]).CGColor];
   g.startPoint=CGPointMake(0,0);g.endPoint=CGPointMake(1,1);[prev.layer addSublayer:g];
-  UIImage *img=S(skin[@"i"],34);
+  UIImage *img=S(skin[@"i"],30);
   if(img){
     UIImageView *iv=[[UIImageView alloc]initWithImage:img];
     iv.tintColor=UIColor.whiteColor;iv.contentMode=UIViewContentModeScaleAspectFit;
-    iv.frame=CGRectMake(prev.bounds.size.width/2-20,prev.bounds.size.height/2-20,40,40);[prev addSubview:iv];
+    iv.frame=CGRectMake(prev.bounds.size.width/2-18,prev.bounds.size.height/2-18,36,36);[prev addSubview:iv];
   }else{
     UILabel *gl=[[UILabel alloc]initWithFrame:prev.bounds];
-    gl.text=@"✦";gl.textColor=UIColor.whiteColor;gl.textAlignment=NSTextAlignmentCenter;gl.font=[UIFont systemFontOfSize:34];[prev addSubview:gl];
+    gl.text=@"✦";gl.textColor=UIColor.whiteColor;gl.textAlignment=NSTextAlignmentCenter;gl.font=[UIFont systemFontOfSize:30];[prev addSubview:gl];
   }
-  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,92,w-24,20)];
-  nm.text=skin[@"n"];nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[card addSubview:nm];
-  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,113,w-24,16)];
+  CGFloat nameY=10+side+8;
+  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY,w-24,19)];
+  nm.text=skin[@"n"];nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];nm.textAlignment=NSTextAlignmentCenter;[card addSubview:nm];
+  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY+20,w-24,15)];
+  sb.textAlignment=NSTextAlignmentCenter;
   sb.text=@"Local preview";sb.textColor=C(0x98989F);sb.font=[UIFont systemFontOfSize:11];[card addSubview:sb];
   BOOL applied=[[NSUserDefaults standardUserDefaults]boolForKey:[self key:skin[@"n"]]];
   UIButton *ap=[UIButton buttonWithType:UIButtonTypeCustom];
-  ap.frame=CGRectMake(10,h-44,w-20,34);ap.layer.cornerRadius=10;ap.layer.masksToBounds=YES;ap.tag=idx;
+  ap.frame=CGRectMake(10,h-42,w-20,32);ap.layer.cornerRadius=10;ap.layer.masksToBounds=YES;ap.tag=idx;
   [ap setTitle:applied?@"Applied ✓":@"Apply" forState:UIControlStateNormal];
   ap.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightBold];
   ap.backgroundColor=applied?C(0x14532D):C(0x2ECC62);
