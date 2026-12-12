@@ -322,20 +322,20 @@ static void scan_named_classes(void) {
         }
     }
     // keep only the most hero-like names (bounds the per-scan object enumeration cost)
-    if (g_namedCls.size() > 24) {
+    if (g_namedCls.size() > 10) {
         std::vector<size_t> ord(g_namedCls.size());
         for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
         std::stable_sort(ord.begin(), ord.end(), [](size_t a, size_t b) {
             return name_rank(g_namedName[a]) > name_rank(g_namedName[b]);
         });
         std::vector<IL2Class*> c2; std::vector<std::string> n2; std::vector<int> k2;
-        for (size_t i = 0; i < 24; ++i) {
+        for (size_t i = 0; i < 10; ++i) {
             c2.push_back(g_namedCls[ord[i]]);
             n2.push_back(g_namedName[ord[i]]);
             k2.push_back(0);
         }
         g_namedCls.swap(c2); g_namedName.swap(n2); g_namedCount.swap(k2);
-        keep = 24;
+        keep = 10;
     }
     dlog("named: %d classes", keep);
 }
@@ -505,7 +505,7 @@ static void discover(void) {
     if (!arr || cnt <= 0) { g_stage = "FindObjectsOfType=0"; write_diag(); return; }
 
     std::map<IL2Class*, int> hist;
-    int scan = cnt > 60000 ? 60000 : cnt;
+    int scan = cnt > 12000 ? 12000 : cnt;
     for (int i = 0; i < scan; ++i) {
         IL2Obj* o = il2_at((IL2Array*)arr, i);
         if (!o) continue;
@@ -517,7 +517,7 @@ static void discover(void) {
     std::vector<Cand> cs;
     for (auto& e : hist) {
         std::string nm = cname(e.first);
-        if (e.second < 1 || e.second > 2000) continue;
+        if (e.second < 1 || e.second > 400) continue;
         if (engine_base(nm)) continue;
         IL2Class* k = e.first;
         if (K_comp && !is_component(k)) continue;   // needs a Transform to be drawable
@@ -575,36 +575,7 @@ static void discover(void) {
         }
     }
 
-    // EVIDENCE PASS: how many objects of each top class are actually on screen right now
-    if (g_camok) {
-        IL2Obj* cam0 = M_camMain ? il2_call(M_camMain, nullptr, nullptr) : nullptr;
-        if (cam0) {
-            std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
-                if (a.score != b.score) return a.score > b.score;
-                return a.count < b.count;
-            });
-            int topN = (int)cs.size(); if (topN > 10) topN = 10;
-            for (int i = 0; i < topN; ++i) {
-                int c2 = 0;
-                IL2Obj* a2 = find_all(type_of(cs[i].k), &c2);
-                int vis = 0;
-                int lim = c2 > 60 ? 60 : c2;
-                for (int j = 0; j < lim; ++j) {
-                    IL2Obj* o = il2_at((IL2Array*)a2, j);
-                    if (!o) continue;
-                    IL2Obj* tr = M_getTr ? il2_call(M_getTr, o, nullptr) : nullptr;
-                    if (!tr) continue;
-                    GVec3 p = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
-                    if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-                    float nx, ny;
-                    if (project_pt(cam0, p, nx, ny, 1000, 1000) &&
-                        nx > -0.2f && nx < 1.2f && ny > -0.2f && ny < 1.2f) vis++;
-                }
-                cs[i].score += vis * 150;
-                dlog("onvis %s n=%d vis=%d", cname(cs[i].k).c_str(), c2, vis);
-            }
-        }
-    }
+    // (screen-evidence pass removed: it froze the game - too many scene enumerations)
 
     std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
