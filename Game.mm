@@ -118,6 +118,7 @@ static int g_rescans = 0;
 static int g_rounds = 0;
 static bool g_locked = false;
 static bool g_confident = false;
+static bool g_manual = false;
 static bool g_inited = false;
 static bool g_cands_ready = false;
 static double g_lastDiscover = 0;
@@ -763,7 +764,7 @@ static void gm_frame(void) {
     bool pinned = g_namedPickRank >= 70 && g_namedPick >= 0 &&
                   g_namedPick < (int)g_namedCls.size() && g_candIdx < (int)g_cands.size() &&
                   g_cands[g_candIdx] == g_namedCls[g_namedPick];
-    if (espOn && !g_locked && !pinned && g_cands_ready && !g_cands.empty()) {
+    if (espOn && !g_locked && !pinned && !g_manual && g_cands_ready && !g_cands.empty()) {
         double now = CFAbsoluteTimeGetCurrent();
         if (now - g_candSince > 2.0) {
             int nxt = g_candIdx + 1;
@@ -831,8 +832,34 @@ static void gm_tick_main(void) {
 }
 
 // ---------------- overlay ----------------
+// small tap area in the bottom-right corner: tap = next candidate class (manual select)
+static CGRect g_tapRect(CGRect b) {
+    return CGRectMake(b.size.width * 0.5f - 72, 8, 144, 92);
+}
+static double g_touchT0 = 0;
+
 @interface GView : UIView @end
 @implementation GView
+- (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
+    return CGRectContainsPoint(g_tapRect(self.bounds), point) ? self : nil;
+}
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    g_touchT0 = CFAbsoluteTimeGetCurrent();
+}
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    UITouch* t = [touches anyObject];
+    if (!t) return;
+    CGPoint p = [t locationInView:self];
+    if (!CGRectContainsPoint(g_tapRect(self.bounds), p)) return;
+    if (CFAbsoluteTimeGetCurrent() - g_touchT0 < 0.45) return;   // hold ~half second
+    if (g_cands.empty()) return;
+    g_manual = true;
+    int nxt = g_candIdx + 1;
+    if (nxt >= (int)g_cands.size()) nxt = 0;
+    set_candidate(nxt);
+    g_locked = false;
+    g_confident = false;
+}
 - (void)drawRect:(CGRect)rect {
     CGContextRef c = UIGraphicsGetCurrentContext();
     if (!c) return;
@@ -904,6 +931,30 @@ static void gm_tick_main(void) {
         CGContextSetRGBFillColor(c, 0, 0, 0, 0.72);
         CGContextFillRect(c, CGRectMake(nx0 - 4, ny0 - 4, nsz.width + 10, nsz.height + 10));
         [ns drawAtPoint:CGPointMake(nx0, ny0) withAttributes:at3];
+    }
+
+    // tap button (bottom-right): current class + "TAP = NEXT"
+    {
+        CGRect br = g_tapRect(rect);
+        CGContextSetRGBFillColor(c, 0, 0, 0, 0.7);
+        CGContextFillRect(c, br);
+        CGContextSetRGBStrokeColor(c, 0.4f, 1.f, 0.4f, 0.95f);
+        CGContextSetLineWidth(c, 1.2);
+        CGContextStrokeRect(c, br);
+
+        UIFont* bf = [UIFont fontWithName:@"Menlo" size:9];
+        if (!bf) bf = [UIFont systemFontOfSize:9];
+        NSDictionary* atb = @{ NSFontAttributeName: bf,
+                               NSForegroundColorAttributeName: [UIColor colorWithRed:0.6f green:1.f blue:0.6f alpha:1.f] };
+
+        const char* cn = (g_cands.empty() || g_candIdx >= (int)g_cands.size()) ? "-" : cname(g_cands[g_candIdx]).c_str();
+        int cn2 = (g_candIdx < (int)g_cands.size()) ? g_candCount[g_candIdx] : 0;
+        NSString* l1 = [NSString stringWithFormat:@"%s [%d/%zu]", cn, g_cands.empty() ? 0 : g_candIdx + 1, g_cands.size()];
+        NSString* l2 = [NSString stringWithFormat:@"n=%d  HOLD=NEXT", cn2];
+        NSString* l3 = [NSString stringWithFormat:@"vis=%d lock=%d", g_visCount, g_locked ? 1 : 0];
+        [l1 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 7) withAttributes:atb];
+        [l2 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 27) withAttributes:atb];
+        [l3 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 47) withAttributes:atb];
     }
 
     double now = CFAbsoluteTimeGetCurrent();
@@ -1030,7 +1081,7 @@ static void gm_tick_main(void) {
         self.view = [[GView alloc] initWithFrame:w.bounds];
         self.view.backgroundColor = [UIColor clearColor];
         self.view.opaque = NO;
-        self.view.userInteractionEnabled = NO;
+        self.view.userInteractionEnabled = YES;   // only the small hold-area actually takes touches
         self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [w addSubview:self.view];
         if (!self.link) {
