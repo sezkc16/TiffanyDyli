@@ -77,7 +77,7 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
 - (void)install{if(self.installed)return;self.installed=YES;[self tryInstall:0];}
 - (void)tryInstall:(NSInteger)n{
   UIWindow *w=[self findWin];
-  if(!w){if(n<30){__unsafe_unretained typeof(self) s=self;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [s tryInstall:n+1]; });}return;}
+  if(!w){if(n<30){dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [self tryInstall:n+1]; });}return;}
   self.win=w;[self makeFloat];[self makePanel];
   NSLog(@"[TIFFANY] UI installed");
 }
@@ -236,7 +236,8 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
     CGFloat x=0;
     for(NSInteger i=0;i<(NSInteger)self.heroes.count;i++){
       NSString *n=self.heroes[i][@"n"];
-      CGFloat w=[[n sizeWithAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]}]width]+36;
+      CGSize ts=[n sizeWithAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]}];
+      CGFloat w=ts.width+36;
       UIButton *c=[UIButton buttonWithType:UIButtonTypeCustom];
       c.frame=CGRectMake(x,2,w,40);c.tag=i;c.layer.cornerRadius=12;c.layer.masksToBounds=YES;
       [c setTitle:n forState:UIControlStateNormal];
