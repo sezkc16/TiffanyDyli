@@ -712,6 +712,7 @@ static void gm_tick_main(void) {
     bool ds  = pref("TIFFANY_esp_distance", true);
     bool ln  = pref("TIFFANY_esp_lines", true);
     CGFloat W = rect.size.width, H = rect.size.height;
+    std::vector<CGPoint> drawn;
     for (auto& g : g_heroes) {
         if (!g.vis) continue;
         CGFloat x1 = g.hnx * W, y1 = g.hny * H;
@@ -720,6 +721,13 @@ static void gm_tick_main(void) {
         CGFloat h = bot - top;
         if (h < 10) { bot = top + 10; h = 10; }       // guarantee a visible box
         CGFloat cx = (x1 + x2) * 0.5f;
+        CGFloat cyc = (top + bot) * 0.5f;
+        // merge duplicate boxes for the same hero (class can have 2 objects per hero)
+        bool dup = false;
+        for (auto& p : drawn)
+            if (fabs(p.x - cx) < W * 0.035f && fabs(p.y - cyc) < H * 0.08f) { dup = true; break; }
+        if (dup) continue;
+        drawn.push_back(CGPointMake(cx, cyc));
         CGFloat w = MAX(h * 0.45f, 16.f);
         CGFloat lx = cx - w * 0.5f;
         if (box) {
@@ -737,8 +745,8 @@ static void gm_tick_main(void) {
         if (ln) {
             CGContextSetRGBStrokeColor(c, 1, 1, 1, .25);
             CGContextSetLineWidth(c, 1);
-            CGContextMoveToPoint(c, W * .5f, H);
-            CGContextAddLineToPoint(c, cx, bot);
+            CGContextMoveToPoint(c, W * .5f, 0);
+            CGContextAddLineToPoint(c, cx, top);
             CGContextStrokePath(c);
         }
         if (nm && !g.name.empty()) {
