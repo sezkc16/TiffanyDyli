@@ -50,8 +50,11 @@ typedef IL2Method* (*f_meth)(IL2Class*, const char*, int);
 typedef IL2Obj* (*f_invoke)(const IL2Method*, void*, void**, IL2Obj**);
 typedef IL2Domain* (*f_attach)(IL2Domain*);
 typedef IL2Class* (*f_parent)(IL2Class*);
+typedef size_t (*f_imgcount)(IL2Image*);
+typedef IL2Class* (*f_imgclass)(IL2Image*, size_t);
 
 static f_dom P_dom; static f_asm P_asm; static f_img P_img; static f_imgname P_imgname;
+static f_imgcount P_imgcount; static f_imgclass P_imgclass;
 static f_cls P_cls; static f_clsname P_clsname; static f_objcls P_objcls;
 static f_field P_field; static f_foff P_foff; static f_ctype P_ctype; static f_tobj P_tobj;
 static f_meth P_meth; static f_invoke P_invoke; static f_attach P_attach; static f_parent P_parent;
@@ -75,6 +78,8 @@ static bool il2_load(void) {
     LD(P_invoke, "il2cpp_runtime_invoke");
     LD(P_attach, "il2cpp_thread_attach");
     LD(P_parent, "il2cpp_class_get_parent");
+    LD(P_imgcount, "il2cpp_image_get_class_count");
+    LD(P_imgclass, "il2cpp_image_get_class");
     if (!P_dom || !P_asm || !P_img || !P_cls || !P_meth || !P_invoke) return false;
     g_domain = P_dom();
     if (g_domain && P_attach) P_attach(g_domain);
@@ -112,6 +117,7 @@ static int g_scans = 0;
 static int g_rescans = 0;
 static int g_rounds = 0;
 static bool g_locked = false;
+static bool g_confident = false;
 static bool g_inited = false;
 static bool g_cands_ready = false;
 static double g_lastDiscover = 0;
@@ -128,6 +134,13 @@ static std::map<void*, float> g_moveAccum;
 static int g_imgCount = 0, g_totalObjs = 0, g_enumMode = 0;
 static IL2Class* K_res = nullptr;
 static IL2Method* M_resFind = nullptr;
+// named-class scan (searches every assembly for hero-like class names)
+static bool g_namedScanned = false;
+static std::vector<IL2Class*> g_namedCls;
+static std::vector<std::string> g_namedName;
+static std::vector<int> g_namedCount;
+static int g_namedPick = -1;
+static int g_namedPickRank = -1;
 
 static std::string g_stage = "boot";
 static std::vector<std::string> g_diag;
@@ -199,6 +212,121 @@ static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
         if (*count > 0) { g_enumMode = 3; return a; }
     }
     return nullptr;
+}
+
+// ---------------- named class search ----------------
+// Unity side junk we never want to draw on
+static bool junk_name(const std::string& nm) {
+    if (nm.empty()) return true;
+    return ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") || ci(nm, "skin") ||
+           ci(nm, "manager") || ci(nm, "mgr") || ci(nm, "ui") || ci(nm, "text") ||
+           ci(nm, "sprite") || ci(nm, "material") || ci(nm, "shader") || ci(nm, "audio") ||
+           ci(nm, "font") || ci(nm, "clip") || ci(nm, "texture") || ci(nm, "mesh") ||
+           ci(nm, "loading") || ci(nm, "camera") || ci(nm, "image") || ci(nm, "rect") ||
+           ci(nm, "particle") || ci(nm, "trail") || ci(nm, "vfx") || ci(nm, "flare") ||
+           ci(nm, "glow") || ci(nm, "bezier") || ci(nm, "util") || ci(nm, "script") ||
+           ci(nm, "profil") || ci(nm, "scan") || ci(nm, "animator") || ci(nm, "canvas") ||
+           ci(nm, "projectile") || ci(nm, "missile") || ci(nm, "bullet") || ci(nm, "skill") ||
+           ci(nm, "summon") || ci(nm, "damage") || ci(nm, "buff") || ci(nm, "aura") ||
+           ci(nm, "marker") || ci(nm, "cursor") || ci(nm, "indicator") || ci(nm, "guide") ||
+           ci(nm, "shadow") || ci(nm, "decal") || ci(nm, "sound") || ci(nm, "voice") ||
+           ci(nm, "joystick") || ci(nm, "arrow") || ci(nm, "ring") || ci(nm, "button") ||
+           ci(nm, "panel") || ci(nm, "window") || ci(nm, "layout") || ci(nm, "localize") ||
+           ci(nm, "spine") || ci(nm, "assetbundle") || ci(nm, "singleton") || ci(nm, "helper");
+}
+
+// how hero-like a class name is (higher = more likely the thing we want boxes on)
+static int name_rank(const std::string& nm) {
+    if (nm.empty() || junk_name(nm)) return -1;
+    if (ci(nm, "basehero") || ci(nm, "herobase")) return 130;
+    if (ci(nm, "entityhero")) return 125;
+    if (ci(nm, "hero")) return 120;
+    if (ci(nm, "baseactor")) return 100;
+    if (ci(nm, "actor")) return 95;
+    if (ci(nm, "baseunit") || ci(nm, "combatunit") || ci(nm, "gameunit")) return 90;
+    if (ci(nm, "unit")) return 85;
+    if (ci(nm, "battleplayer")) return 80;
+    if (ci(nm, "player")) return 75;
+    if (ci(nm, "character")) return 70;
+    if (ci(nm, "soldier") || ci(nm, "creep")) return 40;
+    if (ci(nm, "minion")) return 35;
+    if (ci(nm, "monster")) return 30;
+    if (ci(nm, "turret") || ci(nm, "tower")) return 10;
+    return -1;
+}
+
+// walk every image/class once and remember the hero-like names
+static void scan_named_classes(void) {
+    g_namedScanned = true;
+    g_namedCls.clear(); g_namedName.clear(); g_namedCount.clear();
+    if (!g_domain || !P_asm || !P_imgcount || !P_imgclass) { dlog("named: enum missing"); return; }
+    size_t n = 0;
+    const void** asms = P_asm(g_domain, &n);
+    int keep = 0;
+    for (size_t i = 0; i < n; ++i) {
+        IL2Image* im = P_img(asms[i]);
+        if (!im) continue;
+        size_t cc = P_imgcount(im);
+        for (size_t c = 0; c < cc; ++c) {
+            IL2Class* k = P_imgclass(im, c);
+            if (!k) continue;
+            std::string nm = cname(k);
+            if (name_rank(nm) < 0) continue;
+            if (K_comp && !is_component(k)) continue;   // needs a Transform to be drawable
+            g_namedCls.push_back(k);
+            g_namedName.push_back(nm);
+            g_namedCount.push_back(0);
+            keep++;
+        }
+    }
+    // keep only the most hero-like names (bounds the per-scan object enumeration cost)
+    if (g_namedCls.size() > 24) {
+        std::vector<size_t> ord(g_namedCls.size());
+        for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+        std::stable_sort(ord.begin(), ord.end(), [](size_t a, size_t b) {
+            return name_rank(g_namedName[a]) > name_rank(g_namedName[b]);
+        });
+        std::vector<IL2Class*> c2; std::vector<std::string> n2; std::vector<int> k2;
+        for (size_t i = 0; i < 24; ++i) {
+            c2.push_back(g_namedCls[ord[i]]);
+            n2.push_back(g_namedName[ord[i]]);
+            k2.push_back(0);
+        }
+        g_namedCls.swap(c2); g_namedName.swap(n2); g_namedCount.swap(k2);
+        keep = 24;
+    }
+    dlog("named: %d classes", keep);
+}
+
+// refresh live object counts + pick the best named class
+static void refresh_named(void) {
+    if (!g_namedScanned) scan_named_classes();
+    if (g_namedCls.empty()) { g_namedPick = -1; g_namedPickRank = -1; g_confident = false; return; }
+    int best = -1, bestScore = -100000;
+    for (size_t i = 0; i < g_namedCls.size(); ++i) {
+        int cnt = 0;
+        find_all(type_of(g_namedCls[i]), &cnt);
+        g_namedCount[i] = cnt;
+        if (cnt <= 0 || cnt > 200) continue;
+        int r = name_rank(g_namedName[i]);
+        int sc = r * 10;
+        // heroes: a handful of instances (1-12). minions/towers are many.
+        if (r >= 70) {
+            if (cnt >= 1 && cnt <= 12) sc += 40;
+            else if (cnt <= 30) sc += 10;
+        } else {
+            if (cnt > 12) sc += 5;
+        }
+        if (sc > bestScore) { bestScore = sc; best = (int)i; }
+    }
+    g_namedPick = best;
+    g_namedPickRank = best >= 0 ? name_rank(g_namedName[best]) : -1;
+    if (best < 0) g_confident = false;
+    for (size_t i = 0; i < g_namedName.size(); ++i) {
+        if (g_namedCount[i] > 0)
+            dlog("named #%zu %s n=%d%s", i, g_namedName[i].c_str(), g_namedCount[i],
+                 (int)i == g_namedPick ? " <=" : "");
+    }
 }
 
 // resolve hp / maxhp / name offsets for the active candidate class
@@ -343,28 +471,13 @@ static void discover(void) {
     for (auto& e : hist) {
         std::string nm = cname(e.first);
         if (e.second < 1 || e.second > 120) continue;
-        if (ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") || ci(nm, "skin") ||
-            ci(nm, "manager") || ci(nm, "mgr") || ci(nm, "ui") || ci(nm, "text") ||
-            ci(nm, "sprite") || ci(nm, "material") || ci(nm, "shader") || ci(nm, "audio") ||
-            ci(nm, "font") || ci(nm, "clip") || ci(nm, "texture") || ci(nm, "mesh") ||
-            ci(nm, "loading") || ci(nm, "camera") || ci(nm, "image") ||
-            ci(nm, "particle") || ci(nm, "trail") || ci(nm, "vfx") || ci(nm, "flare") ||
-            ci(nm, "glow") || ci(nm, "bezier") || ci(nm, "util") || ci(nm, "script") ||
-            ci(nm, "profil") || ci(nm, "scan") || ci(nm, "animator") ||
-            ci(nm, "projectile") || ci(nm, "missile") || ci(nm, "bullet") || ci(nm, "skill") ||
-            ci(nm, "summon") || ci(nm, "damage") || ci(nm, "buff") || ci(nm, "aura") ||
-            ci(nm, "marker") || ci(nm, "cursor") || ci(nm, "indicator") || ci(nm, "guide") ||
-            ci(nm, "shadow") || ci(nm, "decal") || ci(nm, "sound") || ci(nm, "voice") ||
-            ci(nm, "joystick") || ci(nm, "arrow") || ci(nm, "ring")) continue;
+        if (junk_name(nm)) continue;
 
         int sc = 0;
-        if (ci(nm, "hero")) sc = 100;
-        else if (ci(nm, "actor")) sc = 80;
+        int r = name_rank(nm);
+        if (r > 0) sc = r;
         else if (ci(nm, "character")) sc = 70;
-        else if (ci(nm, "unit")) sc = 60;
-        else if (ci(nm, "player")) sc = 50;
         else if (ci(nm, "battle")) sc = 40;
-        else if (ci(nm, "monster") || ci(nm, "minion") || ci(nm, "creep") || ci(nm, "tower")) sc = 20;
 
         IL2Class* k = e.first;
         int fsc = 0;
@@ -395,6 +508,21 @@ static void discover(void) {
     dlog("cands: %zu", g_cands.size());
     for (size_t i = 0; i < g_cands.size(); ++i)
         dlog(" #%zu n=%d %s", i, g_candCount[i], cname(g_cands[i]).c_str());
+
+    // named-class pass: if a class name really looks like a hero/actor/unit, put it first
+    refresh_named();
+    if (g_namedPick >= 0 && g_namedPick < (int)g_namedCls.size()) {
+        IL2Class* pk = g_namedCls[g_namedPick];
+        int pcnt = g_namedCount[g_namedPick];
+        if (pcnt > 0) {
+            for (size_t i = 0; i < g_cands.size(); ++i)
+                if (g_cands[i] == pk) { g_cands.erase(g_cands.begin() + i); g_candCount.erase(g_candCount.begin() + i); break; }
+            g_cands.insert(g_cands.begin(), pk);
+            g_candCount.insert(g_candCount.begin(), pcnt);
+            g_confident = g_namedPickRank >= 70;
+            dlog("PICK: %s n=%d", g_namedName[g_namedPick].c_str(), pcnt);
+        }
+    }
 
     if (g_cands.empty()) {
         if (g_scans < 25) { g_stage = "scanning"; return; }
@@ -628,11 +756,14 @@ static void gm_frame(void) {
 
     if (g_moveCount > 0) g_lastMoveTime = CFAbsoluteTimeGetCurrent();
 
-    // lock only when it looks like real units: visible AND (moving OR has an hp field)
-    if (!g_locked && g_visCount >= 1 && (g_moveCount >= 1 || O_hp != 0)) g_locked = true;
+    // lock only when it looks like real units: visible AND (moving, has an hp field, or we know the class by name)
+    if (!g_locked && g_visCount >= 1 && (g_confident || g_moveCount >= 1 || O_hp != 0)) g_locked = true;
 
-    // keep cycling candidates until locked
-    if (espOn && !g_locked && g_cands_ready && !g_cands.empty()) {
+    // keep cycling candidates until locked (but never walk away from a confident hero-named class)
+    bool pinned = g_namedPickRank >= 70 && g_namedPick >= 0 &&
+                  g_namedPick < (int)g_namedCls.size() && g_candIdx < (int)g_cands.size() &&
+                  g_cands[g_candIdx] == g_namedCls[g_namedPick];
+    if (espOn && !g_locked && !pinned && g_cands_ready && !g_cands.empty()) {
         double now = CFAbsoluteTimeGetCurrent();
         if (now - g_candSince > 2.0) {
             int nxt = g_candIdx + 1;
@@ -753,6 +884,28 @@ static void gm_tick_main(void) {
         [cs drawAtPoint:CGPointMake(cx0, 12) withAttributes:at2];
     }
 
+    // named-class hits (bottom-left): tells us exactly which class names exist in this build
+    if (!g_namedName.empty()) {
+        NSMutableString* ns = [NSMutableString stringWithFormat:@"NAMED %zu", g_namedName.size()];
+        int shown = 0;
+        for (size_t i = 0; i < g_namedName.size() && shown < 12; ++i) {
+            if (g_namedCount[i] <= 0) continue;
+            [ns appendFormat:@"\n%s%s n=%d", ((int)i == g_namedPick) ? ">" : " ",
+             g_namedName[i].c_str(), g_namedCount[i]];
+            shown++;
+        }
+        UIFont* nf = [UIFont fontWithName:@"Menlo" size:9];
+        if (!nf) nf = [UIFont systemFontOfSize:9];
+        NSDictionary* at3 = @{ NSFontAttributeName: nf,
+                               NSForegroundColorAttributeName: [UIColor colorWithRed:1.f green:0.85f blue:0.4f alpha:1.f] };
+        CGSize nsz = [ns sizeWithAttributes:at3];
+        CGFloat nx0 = 8;
+        CGFloat ny0 = rect.size.height - nsz.height - 14;
+        CGContextSetRGBFillColor(c, 0, 0, 0, 0.72);
+        CGContextFillRect(c, CGRectMake(nx0 - 4, ny0 - 4, nsz.width + 10, nsz.height + 10));
+        [ns drawAtPoint:CGPointMake(nx0, ny0) withAttributes:at3];
+    }
+
     double now = CFAbsoluteTimeGetCurrent();
     bool showPages = !g_diag.empty() && (g_state < 2 || (now - g_t0 < 60.0));
     if (showPages) {
@@ -773,7 +926,8 @@ static void gm_tick_main(void) {
 
     if (!pref("TIFFANY_esp_enable", false)) return;
     // don't draw stale/lobby boxes: only when locked on a moving (in-battle) class
-    if (!g_locked || (CFAbsoluteTimeGetCurrent() - g_lastMoveTime) > 2.5) return;
+    if (!g_locked) return;
+    if (!g_confident && (CFAbsoluteTimeGetCurrent() - g_lastMoveTime) > 2.5) return;
     bool box = pref("TIFFANY_esp_box", true);
     bool nm  = pref("TIFFANY_esp_name", true);
     bool hp  = pref("TIFFANY_esp_health", true);
