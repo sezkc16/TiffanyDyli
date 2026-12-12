@@ -122,6 +122,7 @@ static bool g_manual = false;
 static GVec3 g_anchorPos;
 static bool g_anchorTried = false;
 static bool g_cmUnits = true;       // used by the movement probe
+static bool g_useActiveOnly = false;
 static std::map<IL2Class*, GVec3> g_clsPrevAvg;
 static bool g_inited = false;
 static bool g_cands_ready = false;
@@ -210,6 +211,13 @@ static IL2Field* field_up(IL2Class* k, const char* nm) {
 static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
     *count = 0;
     if (!typeObj) return nullptr;
+    // FindObjectsOfTypeAll first: in a real match most units are not in the "active" set
+    if (M_resFind) {
+        void* p[1] = { typeObj };
+        IL2Obj* a = il2_call(M_resFind, nullptr, p);
+        *count = il2_len((IL2Array*)a);
+        if (*count > 0) { g_enumMode = 3; return a; }
+    }
     if (M_find) {
         void* p[1] = { typeObj };
         IL2Obj* a = il2_call(M_find, nullptr, p);
@@ -491,7 +499,16 @@ static GVec3 bx_vec(IL2Obj* o);   // defined below
 static void discover(void) {
     if (!g_inited) return;
     int cnt = 0;
-    IL2Obj* arr = find_all(g_objType, &cnt);
+    IL2Obj* arr = nullptr;
+    // FindObjectsOfType only returns *active* objects. In a real match the units are not in that
+    // set (326 objects), so use FindObjectsOfTypeAll which also returns inactive/persistent ones.
+    if (M_resFind && !g_useActiveOnly) {
+        void* p[1] = { g_objType };
+        arr = il2_call(M_resFind, nullptr, p);
+        cnt = il2_len((IL2Array*)arr);
+        if (cnt > 0) g_enumMode = 3;
+    }
+    if (cnt <= 0) { arr = find_all(g_objType, &cnt); }
     g_totalObjs = cnt;
     dlog("objects: %d enum:%d", cnt, g_enumMode);
     g_scans++;
@@ -555,35 +572,46 @@ static void discover(void) {
     });
 
     // MOVEMENT PROBE: heroes walk, static SDK props / towers do not. +400 for classes that moved.
+    // Done as ONE pass over the array we already have (no extra scene walks = no lag).
     {
         int probe = (int)cs.size(); if (probe > 18) probe = 18;
+        std::map<IL2Class*, GVec3> psum;
+        std::map<IL2Class*, int> pcnt;
         for (int i = 0; i < probe; ++i) {
-            int c2 = 0;
-            IL2Obj* a2 = find_all(type_of(cs[i].k), &c2);
-            if (c2 <= 0) continue;
-            int lim = c2 > 8 ? 8 : c2;
-            GVec3 sum = { 0, 0, 0 };
-            int got = 0;
-            for (int j = 0; j < lim; ++j) {
-                IL2Obj* o = il2_at((IL2Array*)a2, j);
-                if (!o) continue;
-                IL2Obj* tr = M_getTr ? il2_call(M_getTr, o, nullptr) : nullptr;
-                if (!tr) continue;
-                GVec3 p = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
-                if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-                sum.x += p.x; sum.y += p.y; sum.z += p.z; got++;
-            }
-            if (got == 0) continue;
-            GVec3 avg = { sum.x / got, sum.y / got, sum.z / got };
-            auto it = g_clsPrevAvg.find(cs[i].k);
+            psum[cs[i].k] = GVec3{ 0, 0, 0 };
+            pcnt[cs[i].k] = 0;
+        }
+        for (int i = 0; i < scan; ++i) {
+            IL2Obj* o = il2_at((IL2Array*)arr, i);
+            if (!o) continue;
+            IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
+            if (!k) continue;
+            auto it = pcnt.find(k);
+            if (it == pcnt.end()) continue;
+            if (it->second >= 8) continue;      // sample max 8 objects per class
+            IL2Obj* tr = M_getTr ? il2_call(M_getTr, o, nullptr) : nullptr;
+            if (!tr) continue;
+            GVec3 p = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
+            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+            GVec3& s = psum[k];
+            s.x += p.x; s.y += p.y; s.z += p.z;
+            it->second++;
+        }
+        for (int i = 0; i < probe; ++i) {
+            IL2Class* k = cs[i].k;
+            int got = pcnt[k];
+            if (got <= 0) continue;
+            GVec3 s = psum[k];
+            GVec3 avg = { s.x / got, s.y / got, s.z / got };
+            auto it = g_clsPrevAvg.find(k);
             if (it != g_clsPrevAvg.end()) {
                 float dx = avg.x - it->second.x, dy = avg.y - it->second.y, dz = avg.z - it->second.z;
                 float d = sqrtf(dx * dx + dy * dy + dz * dz);
                 float need = g_cmUnits ? 25.f : 0.25f;
                 if (d > need) cs[i].score += 400;
-                dlog("mv %s n=%d d=%.1f", cname(cs[i].k).c_str(), c2, d);
+                dlog("mv %s n=%d d=%.1f", cname(k).c_str(), got, d);
             }
-            g_clsPrevAvg[cs[i].k] = avg;
+            g_clsPrevAvg[k] = avg;
         }
     }
 
@@ -730,6 +758,31 @@ static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
     return true;
 }
 
+// FindObjectsOfTypeAll() is expensive (full scene walk), so cache the object list of the
+// selected class and only refresh it twice a second.
+static std::vector<IL2Obj*> g_objCache;
+static IL2Obj* g_objCacheType = nullptr;
+static double  g_objCacheT = 0;
+static int     g_objCacheTotal = 0;
+
+static void obj_cache_refresh(IL2Obj* type, bool force) {
+    if (!type) { g_objCache.clear(); g_objCacheTotal = 0; g_objCacheType = nullptr; return; }
+    double now = CFAbsoluteTimeGetCurrent();
+    if (!force && type == g_objCacheType && now - g_objCacheT < 1.5) return;
+    g_objCacheType = type;
+    g_objCacheT = now;
+    int n = 0;
+    IL2Obj* arr = find_all(type, &n);
+    g_objCacheTotal = n;
+    int lim = n > 160 ? 160 : n;
+    g_objCache.clear();
+    if (lim > 0) g_objCache.reserve(lim);
+    for (int i = 0; i < lim; ++i) {
+        IL2Obj* o = il2_at((IL2Array*)arr, i);
+        if (o) g_objCache.push_back(o);
+    }
+}
+
 static void gm_frame(void) {
     bool espOn   = pref("TIFFANY_esp_enable", false);
     bool aimOn   = pref("TIFFANY_aim_enable", false);
@@ -791,16 +844,15 @@ static void gm_frame(void) {
     g_cmUnits = fabsf(g_campos.y) > 50.f;
 
     std::vector<GHero> out;
-    int n = 0;
-    IL2Obj* arr = find_all(g_heroType, &n);
-    g_objcount = n;
-    if (n > 128) n = 128;
+    obj_cache_refresh(g_heroType, false);   // cached: heavy scene walk only twice per second
+    g_objcount = g_objCacheTotal;
+    int n = (int)g_objCache.size();
     g_validCount = 0; g_infrontCount = 0; g_visCount = 0; g_moveCount = 0;
     float heroH = g_cmUnits ? 180.f : 1.8f;
     bool compOk = is_component(g_heroCls);
 
     for (int i = 0; i < n; ++i) {
-        IL2Obj* h = il2_at((IL2Array*)arr, i);
+        IL2Obj* h = g_objCache[i];
         if (!h) continue;
         IL2Obj* tr = (compOk && M_getTr) ? il2_call(M_getTr, h, nullptr) : nullptr;
         if (!tr) continue;
@@ -906,7 +958,8 @@ static void anchor_switch(void) {
     lastTry = now;
     g_anchorTried = true;
     float lim = g_cmUnits ? 300.f : 3.f;
-    for (size_t i = 0; i < g_cands.size(); ++i) {
+    int maxi = (int)g_cands.size(); if (maxi > 12) maxi = 12;   // cap: each find_all is a full scene walk
+    for (int i = 0; i < maxi; ++i) {
         if ((int)i == g_candIdx) continue;
         int c2 = 0;
         IL2Obj* a2 = find_all(type_of(g_cands[i]), &c2);
