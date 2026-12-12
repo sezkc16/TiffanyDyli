@@ -98,3 +98,741 @@ static IL2Method *M_camMain = nullptr, *M_camAll = nullptr, *M_camGetFov = nullp
 static IL2Method *M_camW2VP = nullptr;
 static IL2Method *M_find = nullptr, *M_findBy = nullptr;
 static IL2Obj* g_objType = nullptr;
+static IL2Class* g_heroCls = nullptr;
+static IL2Obj* g_heroType = nullptr;
+static size_t O_hp = 0, O_maxhp = 0, O_name = 0;
+static int g_state = 0;
+static float g_nativeFov = 0;
+static float g_lastApplied = 0;
+static bool g_prevDrone = false;
+static double g_t0 = 0, g_lastBoot = 0;
+static int g_scans = 0;
+static int g_rescans = 0;
+static int g_rounds = 0;
+static bool g_locked = false;
+static bool g_inited = false;
+static bool g_cands_ready = false;
+static double g_lastDiscover = 0;
+
+static std::vector<IL2Class*> g_cands;
+static std::vector<int> g_candCount;
+static int g_candIdx = 0;
+static double g_candSince = 0;
+static int g_imgCount = 0, g_totalObjs = 0, g_enumMode = 0;
+static IL2Class* K_res = nullptr;
+static IL2Method* M_resFind = nullptr;
+
+static std::string g_stage = "boot";
+static std::vector<std::string> g_diag;
+
+static void dlog(const char* fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    if (g_diag.size() < 60) g_diag.push_back(std::string(buf));
+    NSLog(@"[TIFFANY] %s", buf);
+}
+
+static bool pref(const char* k, bool def) {
+    NSString* key = [NSString stringWithUTF8String:k];
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+    return v ? [[NSUserDefaults standardUserDefaults] boolForKey:key] : def;
+}
+static float preff(const char* k, float def) {
+    NSString* key = [NSString stringWithUTF8String:k];
+    return [[NSUserDefaults standardUserDefaults] objectForKey:key]
+           ? [[NSUserDefaults standardUserDefaults] floatForKey:key] : def;
+}
+static std::string lower(std::string s) {
+    for (auto& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+static bool ci(const std::string& s, const char* t) {
+    return lower(s).find(lower(std::string(t))) != std::string::npos;
+}
+static std::string cname(IL2Class* k) {
+    const char* n = (k && P_clsname) ? P_clsname(k) : nullptr;
+    return n ? std::string(n) : std::string("?");
+}
+static IL2Obj* type_of(IL2Class* k) {
+    if (!k || !P_ctype || !P_tobj) return nullptr;
+    IL2Type* t = P_ctype(k);
+    return t ? P_tobj(t) : nullptr;
+}
+static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
+    *count = 0;
+    if (!typeObj) return nullptr;
+    if (M_find) {
+        void* p[1] = { typeObj };
+        IL2Obj* a = il2_call(M_find, nullptr, p);
+        *count = il2_len((IL2Array*)a);
+        if (*count > 0) { g_enumMode = 1; return a; }
+    }
+    if (M_findBy) {
+        int32_t sm = 0;
+        void* p[2] = { typeObj, &sm };
+        IL2Obj* a = il2_call(M_findBy, nullptr, p);
+        *count = il2_len((IL2Array*)a);
+        if (*count > 0) { g_enumMode = 2; return a; }
+    }
+    if (M_resFind) {
+        void* p[1] = { typeObj };
+        IL2Obj* a = il2_call(M_resFind, nullptr, p);
+        *count = il2_len((IL2Array*)a);
+        if (*count > 0) { g_enumMode = 3; return a; }
+    }
+    return nullptr;
+}
+
+// resolve hp / maxhp / name offsets for the active candidate class
+static void resolve_fields(void) {
+    O_hp = O_maxhp = O_name = 0;
+    if (!g_heroCls || !P_field) return;
+    const char* hn[] = { "hp", "health", "Hp", "HP", "HpValue", "curHp", "mHp", "hpValue", "HPValue" };
+    const char* mn[] = { "maxHp", "maxHealth", "max_hp", "HpMax", "hpMax", "mMaxHp", "MaxHp" };
+    const char* nn[] = { "name", "playerName", "heroName", "nickName", "Name", "mName" };
+    for (int i = 0; i < 9 && !O_hp; ++i) { IL2Field* f = P_field(g_heroCls, hn[i]); if (f) O_hp = P_foff(f); }
+    for (int i = 0; i < 7 && !O_maxhp; ++i) { IL2Field* f = P_field(g_heroCls, mn[i]); if (f) O_maxhp = P_foff(f); }
+    for (int i = 0; i < 6 && !O_name; ++i) { IL2Field* f = P_field(g_heroCls, nn[i]); if (f) O_name = P_foff(f); }
+}
+
+// ---------------- boot / discover ----------------
+static void write_diag(void) {
+    NSMutableString* s = [NSMutableString string];
+    [s appendFormat:@"stage: %s\n", g_stage.c_str()];
+    for (auto& l : g_diag) [s appendFormat:@"%s\n", l.c_str()];
+    NSString* docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSString* p = [docs stringByAppendingPathComponent:@"tiffany_diag.txt"];
+    [s writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSLog(@"[TIFFANY] diag -> %@", p);
+}
+
+static void set_candidate(int i) {
+    if (g_cands.empty()) return;
+    if (i < 0) i = 0;
+    if (i >= (int)g_cands.size()) i = 0;
+    g_candIdx = i;
+    g_heroCls = g_cands[i];
+    g_heroType = type_of(g_heroCls);
+    resolve_fields();
+    g_candSince = CFAbsoluteTimeGetCurrent();
+    NSLog(@"[TIFFANY] candidate %d/%zu %s hp=%zu name=%zu",
+          i + 1, g_cands.size(), cname(g_heroCls).c_str(), O_hp, O_name);
+}
+
+static void il2_init(void) {
+    g_diag.clear();
+    dlog("esp:%d aim:%d drone:%d zoom:%.1f",
+         pref("TIFFANY_esp_enable", false) ? 1 : 0,
+         pref("TIFFANY_aim_enable", false) ? 1 : 0,
+         pref("TIFFANY_drone_enable", false) ? 1 : 0,
+         preff("TIFFANY_drone_zoom", 1.6f));
+
+    if (!g_domain && !il2_load()) { g_stage = "no il2cpp symbols"; dlog("il2cpp: MISSING"); return; }
+    dlog("il2cpp: ok");
+
+    size_t n = 0;
+    const void** asms = P_asm(g_domain, &n);
+    g_imgCount = (int)n;
+    dlog("images: %zu", n);
+
+    g_core = nullptr;
+    for (size_t i = 0; i < n; ++i) {
+        IL2Image* im = P_img(asms[i]);
+        if (!im) continue;
+        const char* nm = P_imgname(im);
+        if (nm && strstr(nm, "UnityEngine.CoreModule")) { g_core = im; break; }
+    }
+    if (!g_core) { g_stage = "no CoreModule"; dlog("core: MISSING"); return; }
+    dlog("core: ok");
+
+    K_obj  = P_cls(g_core, "UnityEngine", "Object");
+    K_comp = P_cls(g_core, "UnityEngine", "Component");
+    K_tr   = P_cls(g_core, "UnityEngine", "Transform");
+    K_cam  = P_cls(g_core, "UnityEngine", "Camera");
+    K_res  = P_cls(g_core, "UnityEngine", "Resources");
+    dlog("cls: obj=%d comp=%d tr=%d cam=%d res=%d", K_obj ? 1 : 0, K_comp ? 1 : 0, K_tr ? 1 : 0, K_cam ? 1 : 0, K_res ? 1 : 0);
+    if (!K_obj || !K_cam) { g_stage = "no Object/Camera"; return; }
+
+    M_getTr     = K_comp ? P_meth(K_comp, "get_transform", 0) : nullptr;
+    M_getPos    = K_tr ? P_meth(K_tr, "get_position", 0) : nullptr;
+    M_setRot    = K_tr ? P_meth(K_tr, "set_rotation", 1) : nullptr;
+    M_getRot    = K_tr ? P_meth(K_tr, "get_rotation", 0) : nullptr;
+    M_camMain   = P_meth(K_cam, "get_main", 0);
+    M_camAll    = P_meth(K_cam, "get_allCameras", 0);
+    M_camGetFov = P_meth(K_cam, "get_fieldOfView", 0);
+    M_camSetFov = P_meth(K_cam, "set_fieldOfView", 1);
+    M_camW2VP   = P_meth(K_cam, "WorldToViewportPoint", 1);
+    M_find      = P_meth(K_obj, "FindObjectsOfType", 1);
+    M_findBy    = P_meth(K_obj, "FindObjectsByType", 2);
+    M_resFind   = K_res ? P_meth(K_res, "FindObjectsOfTypeAll", 1) : nullptr;
+    dlog("meth: tr=%d pos=%d rot=%d find=%d findBy=%d cam=%d w2vp=%d resFind=%d",
+         M_getTr ? 1 : 0, M_getPos ? 1 : 0, M_getRot ? 1 : 0,
+         M_find ? 1 : 0, M_findBy ? 1 : 0, M_camMain ? 1 : 0, M_camW2VP ? 1 : 0, M_resFind ? 1 : 0);
+
+    IL2Obj* cam = M_camMain ? il2_call(M_camMain, nullptr, nullptr) : nullptr;
+    int all = 0;
+    if (M_camAll) all = il2_len((IL2Array*)il2_call(M_camAll, nullptr, nullptr));
+    dlog("cam: main=%d all=%d", cam ? 1 : 0, all);
+    if (cam) {
+        IL2Obj* ctr = M_getTr ? il2_call(M_getTr, cam, nullptr) : nullptr;
+        if (ctr && M_getPos) {
+            GVec3 cp = { 0, 0, 0 };
+            g_rd((uintptr_t)il2_call(M_getPos, ctr, nullptr) + 0x10, &cp, sizeof(cp));
+            float fov = 0;
+            if (M_camGetFov) g_rd((uintptr_t)il2_call(M_camGetFov, cam, nullptr) + 0x10, &fov, sizeof(fov));
+            if (g_nativeFov <= 0 && fov > 1) g_nativeFov = fov;
+            dlog("campos: %.0f,%.0f,%.0f fov:%.0f", cp.x, cp.y, cp.z, fov);
+        }
+    }
+
+    g_objType = type_of(K_obj);
+    if (!g_objType) dlog("type(obj): NULL");
+    g_inited = true;
+    g_state = 1;
+    g_stage = "engine ready";
+    dlog("engine: ready");
+}
+
+// build hero-candidate list from the current scene (only meaningful once the battle scene is loaded)
+static void discover(void) {
+    if (!g_inited) return;
+    int cnt = 0;
+    IL2Obj* arr = find_all(g_objType, &cnt);
+    g_totalObjs = cnt;
+    dlog("objects: %d enum:%d", cnt, g_enumMode);
+    g_scans++;
+    // intro/loading screen has only a handful of objects; wait for the battle scene (120+)
+    if (cnt < 120 && g_scans < 15) {
+        char b[64]; snprintf(b, sizeof(b), "loading %d", cnt); g_stage = b;
+        return;
+    }
+    if (!arr || cnt <= 0) { g_stage = "FindObjectsOfType=0"; write_diag(); return; }
+
+    std::map<IL2Class*, int> hist;
+    int scan = cnt > 8000 ? 8000 : cnt;
+    for (int i = 0; i < scan; ++i) {
+        IL2Obj* o = il2_at((IL2Array*)arr, i);
+        if (!o) continue;
+        IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
+        if (k) hist[k]++;
+    }
+
+    struct Cand { int score; int dist; int count; IL2Class* k; };
+    std::vector<Cand> cs;
+    for (auto& e : hist) {
+        std::string nm = cname(e.first);
+        if (e.second < 1 || e.second > 120) continue;
+        if (ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") || ci(nm, "skin") ||
+            ci(nm, "manager") || ci(nm, "ui") || ci(nm, "text") ||
+            ci(nm, "sprite") || ci(nm, "material") || ci(nm, "shader") || ci(nm, "audio") ||
+            ci(nm, "font") || ci(nm, "clip") || ci(nm, "texture") || ci(nm, "mesh") ||
+            ci(nm, "loading") || ci(nm, "camera") || ci(nm, "image")) continue;
+
+        int sc = 0;
+        if (ci(nm, "hero")) sc = 100;
+        else if (ci(nm, "actor")) sc = 80;
+        else if (ci(nm, "character")) sc = 70;
+        else if (ci(nm, "unit")) sc = 60;
+        else if (ci(nm, "player")) sc = 50;
+        else if (ci(nm, "battle")) sc = 40;
+        else if (ci(nm, "monster") || ci(nm, "minion") || ci(nm, "creep") || ci(nm, "tower")) sc = 20;
+
+        IL2Class* k = e.first;
+        int fsc = 0;
+        if (P_field) {
+            if (P_field(k, "hp") || P_field(k, "Hp") || P_field(k, "HP") ||
+                P_field(k, "health") || P_field(k, "HpValue") || P_field(k, "curHp")) fsc += 40;
+            if (P_field(k, "name") || P_field(k, "playerName") ||
+                P_field(k, "heroName") || P_field(k, "nickName")) fsc += 40;
+            if (P_field(k, "team") || P_field(k, "camp") || P_field(k, "side") ||
+                P_field(k, "teamId")) fsc += 20;
+        }
+
+        int dist = e.second > 10 ? e.second - 10 : 10 - e.second;
+        cs.push_back(Cand{ sc + fsc, dist, e.second, k });
+    }
+    std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.dist != b.dist) return a.dist < b.dist;
+        return a.count > b.count;
+    });
+
+    g_cands.clear();
+    g_candCount.clear();
+    for (size_t i = 0; i < cs.size() && i < 60; ++i) {
+        g_cands.push_back(cs[i].k);
+        g_candCount.push_back(cs[i].count);
+    }
+    dlog("cands: %zu", g_cands.size());
+    for (size_t i = 0; i < g_cands.size(); ++i)
+        dlog(" #%zu n=%d %s", i, g_candCount[i], cname(g_cands[i]).c_str());
+
+    if (g_cands.empty()) {
+        if (g_scans < 25) { g_stage = "scanning"; return; }
+        g_stage = "no hero class"; dlog("RESULT: no class"); write_diag(); return;
+    }
+
+    set_candidate(0);
+
+    g_cands_ready = true;
+    g_state = 2;
+    g_stage = "READY";
+    dlog("RESULT: ready (%s) hp=%zu max=%zu name=%zu",
+         cname(g_heroCls).c_str(), O_hp, O_maxhp, O_name);
+    write_diag();
+}
+
+// ---------------- frame ----------------
+static GVec3 bx_vec(IL2Obj* o) {
+    GVec3 v{};
+    if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
+    return v;
+}
+static GQuat bx_quat(IL2Obj* o) {
+    GQuat q{ 0, 0, 0, 1 };
+    if (o) g_rd((uintptr_t)o + 0x10, &q, sizeof(q));
+    return q;
+}
+static float bx_f(IL2Obj* o, float d) {
+    float v = d;
+    if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
+    return v;
+}
+static std::string rd_name(uintptr_t str) {
+    if (!str) return "";
+    int len = g_get<int32_t>(str + 0x10);
+    if (len <= 0 || len > 64) return "";
+    std::string s((size_t)len, '?');
+    for (int i = 0; i < len; ++i) {
+        uint16_t c = g_get<uint16_t>(str + 0x14 + (uintptr_t)i * 2);
+        if (c >= 32 && c < 127) s[i] = (char)c;
+    }
+    return s;
+}
+
+struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hnx, hny, fnx, fny; };
+static std::vector<GHero> g_heroes;
+static GVec3 g_campos;
+static GQuat g_camrot;
+static float g_camfov = 90;
+static bool g_camok = false;
+static bool g_cmUnits = true;
+static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
+static int g_scrW = 0, g_scrH = 0;
+static CGFloat g_scale = 2;
+
+// manual fallback (pixels, top-left origin)
+static bool w2s(const GVec3& p, int w, int h, float& ox, float& oy) {
+    if (!g_camok) return false;
+    GQuat inv{ -g_camrot.x, -g_camrot.y, -g_camrot.z, g_camrot.w };
+    GVec3 d{ p.x - g_campos.x, p.y - g_campos.y, p.z - g_campos.z };
+    float tx = 2 * (inv.y * d.z - inv.z * d.y);
+    float ty = 2 * (inv.z * d.x - inv.x * d.z);
+    float tz = 2 * (inv.x * d.y - inv.y * d.x);
+    float rx = d.x + inv.w * tx + (inv.y * tz - inv.z * ty);
+    float ry = d.y + inv.w * ty + (inv.z * tx - inv.x * tz);
+    float rz = d.z + inv.w * tz + (inv.x * ty - inv.y * tx);
+    if (rz < 1.f) return false;
+    float th = tanf(g_camfov * 3.14159265f / 180.f * 0.5f);
+    float asp = (float)w / (float)h;
+    ox = (rx / (rz * th * asp) * 0.5f + 0.5f) * w;
+    oy = (0.5f - ry / (rz * th) * 0.5f) * h;
+    return true;
+}
+
+// primary projection: game's own WorldToViewportPoint -> normalized 0..1, top-left origin
+static bool project_pt(IL2Obj* cam, const GVec3& p, float& nx, float& ny, int sw, int sh) {
+    if (M_camW2VP && cam) {
+        GVec3 arg = p;
+        void* a[1] = { &arg };
+        IL2Obj* r = il2_call(M_camW2VP, cam, a);
+        if (r) {
+            GVec3 v{ 0, 0, 0 };
+            g_rd((uintptr_t)r + 0x10, &v, sizeof(v));
+            if (v.z > 0.05f) { nx = v.x; ny = 1.f - v.y; return true; }
+            return false;
+        }
+    }
+    float ox, oy;
+    if (w2s(p, sw, sh, ox, oy)) { nx = ox / (float)sw; ny = oy / (float)sh; return true; }
+    return false;
+}
+
+static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
+    float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+    float L = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (L < 1e-4f) return false;
+    float fx = dx / L, fy = dy / L, fz = dz / L;
+    float rx = fz, rz = -fx, rl = sqrtf(rx * rx + rz * rz);
+    if (rl < 1e-4f) { rx = 1; rz = 0; rl = 1; }
+    rx /= rl; rz /= rl;
+    float ry = 0;
+    float ux = fy * rz - fz * ry, uy = fz * rx - fx * rz, uz = fx * ry - fy * rx;
+    float m00 = rx, m01 = ux, m02 = fx;
+    float m10 = ry, m11 = uy, m12 = fy;
+    float m20 = rz, m21 = uz, m22 = fz;
+    float tr = m00 + m11 + m22;
+    if (tr > 0) { float s = sqrtf(tr + 1.f) * 2.f; o.w = .25f * s; o.x = (m21 - m12) / s; o.y = (m02 - m20) / s; o.z = (m10 - m01) / s; }
+    else if (m00 > m11 && m00 > m22) { float s = sqrtf(1.f + m00 - m11 - m22) * 2.f; o.w = (m21 - m12) / s; o.x = .25f * s; o.y = (m01 + m10) / s; o.z = (m02 + m20) / s; }
+    else if (m11 > m22) { float s = sqrtf(1.f + m11 - m00 - m22) * 2.f; o.w = (m02 - m20) / s; o.x = (m01 + m10) / s; o.y = .25f * s; o.z = (m12 + m21) / s; }
+    else { float s = sqrtf(1.f + m22 - m00 - m11) * 2.f; o.w = (m10 - m01) / s; o.x = (m02 + m20) / s; o.y = (m12 + m21) / s; o.z = .25f * s; }
+    return true;
+}
+
+static void gm_frame(void) {
+    bool espOn   = pref("TIFFANY_esp_enable", false);
+    bool aimOn   = pref("TIFFANY_aim_enable", false);
+    bool droneOn = pref("TIFFANY_drone_enable", false);
+    float zoom   = preff("TIFFANY_drone_zoom", 1.6f);
+    float aimFov = preff("TIFFANY_aim_fov", 120.f);
+
+    int sw = g_scrW, sh = g_scrH;
+    if (sw <= 0 || sh <= 0) {
+        CGRect nb = [UIScreen mainScreen].nativeBounds;
+        sw = (int)nb.size.width; sh = (int)nb.size.height;
+        if (sw <= 0 || sh <= 0) { sw = 1170; sh = 2532; }
+    }
+
+    IL2Obj* cam = M_camMain ? il2_call(M_camMain, nullptr, nullptr) : nullptr;
+    if (!cam && M_camAll) {
+        IL2Array* a = (IL2Array*)il2_call(M_camAll, nullptr, nullptr);
+        if (il2_len(a) > 0) cam = il2_at(a, 0);
+    }
+    IL2Obj* ctr = (cam && M_getTr) ? il2_call(M_getTr, cam, nullptr) : nullptr;
+    if (ctr) {
+        g_campos = bx_vec(M_getPos ? il2_call(M_getPos, ctr, nullptr) : nullptr);
+        g_camrot = bx_quat(M_getRot ? il2_call(M_getRot, ctr, nullptr) : nullptr);
+        float cur = bx_f(M_camGetFov ? il2_call(M_camGetFov, cam, nullptr) : nullptr, 90.f);
+
+        if (droneOn) {
+            if (!g_prevDrone || g_nativeFov <= 0) g_nativeFov = cur;
+            else if (g_lastApplied > 0 && fabsf(cur - g_lastApplied) > 1.0f) g_nativeFov = cur;
+            float factor = zoom / 1.6f;
+            if (factor < 0.35f) factor = 0.35f;
+            if (factor > 2.5f) factor = 2.5f;
+            float f = g_nativeFov * factor;
+            if (f < 20) f = 20;
+            if (f > 140) f = 140;
+            if (M_camSetFov) { void* a[1] = { &f }; il2_call(M_camSetFov, cam, a); }
+            g_camfov = f;
+            g_lastApplied = f;
+        } else {
+            if (g_prevDrone && g_nativeFov > 0) {
+                float f = g_nativeFov;
+                if (fabsf(cur - f) > 0.5f && M_camSetFov) {
+                    void* a[1] = { &f };
+                    il2_call(M_camSetFov, cam, a);
+                }
+                g_camfov = f;
+            } else {
+                g_camfov = cur;
+                g_nativeFov = cur;
+            }
+            g_lastApplied = 0;
+        }
+        g_prevDrone = droneOn;
+        g_camok = true;
+    } else {
+        g_camok = false;
+    }
+
+    // unit auto-detect: bird-view camera sits high in cm-space (>50) vs metres (~15-25)
+    g_cmUnits = fabsf(g_campos.y) > 50.f;
+
+    std::vector<GHero> out;
+    int n = 0;
+    IL2Obj* arr = find_all(g_heroType, &n);
+    g_objcount = n;
+    if (n > 128) n = 128;
+    g_validCount = 0; g_infrontCount = 0; g_visCount = 0;
+    float heroH = g_cmUnits ? 180.f : 1.8f;
+
+    for (int i = 0; i < n; ++i) {
+        IL2Obj* h = il2_at((IL2Array*)arr, i);
+        if (!h) continue;
+        IL2Obj* tr = M_getTr ? il2_call(M_getTr, h, nullptr) : nullptr;
+        if (!tr) continue;
+        GVec3 f = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
+        if (f.x == 0 && f.y == 0 && f.z == 0) continue;
+        g_validCount++;
+
+        GHero g;
+        g.feet = f;
+        g.head = GVec3{ f.x, f.y + heroH, f.z };
+        g.hp = O_hp ? g_get<float>((uintptr_t)h + O_hp) : 100.f;
+        if (O_name) g.name = rd_name(g_get<uintptr_t>((uintptr_t)h + O_name));
+        float dx = f.x - g_campos.x, dy = f.y - g_campos.y, dz = f.z - g_campos.z;
+        float raw = sqrtf(dx * dx + dy * dy + dz * dz);
+        g.dist = raw / (g_cmUnits ? 100.f : 1.f);
+        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
+
+        if (espOn && g_camok) {
+            float hnx, hny, fnx, fny;
+            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+            if (okf) g_infrontCount++;
+            if (okh && okf) {
+                g.hnx = hnx; g.hny = hny; g.fnx = fnx; g.fny = fny;
+                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                    g.vis = true; g_visCount++;
+                }
+            }
+        }
+        out.push_back(g);
+    }
+
+    // lock once a class yields convincing on-screen boxes
+    if (!g_locked && ((g_visCount >= 2) || (g_visCount >= 1 && O_hp != 0))) g_locked = true;
+
+    // keep cycling candidates until locked
+    if (espOn && !g_locked && g_cands_ready && !g_cands.empty()) {
+        double now = CFAbsoluteTimeGetCurrent();
+        if (now - g_candSince > 2.5) {
+            int nxt = g_candIdx + 1;
+            if (nxt >= (int)g_cands.size()) { nxt = 0; g_rounds++; }
+            set_candidate(nxt);
+        }
+    }
+
+    if (aimOn && g_camok && ctr && !out.empty()) {
+        GHero* best = nullptr;
+        float bd = 1e9f;
+        float lim = aimFov / (float)(sw > 0 ? sw : 1);
+        for (auto& g : out) {
+            if (!g.vis) continue;
+            float cx = g.hnx - 0.5f, cy = g.hny - 0.5f;
+            float dd = sqrtf(cx * cx + cy * cy);
+            if (dd < lim && dd < bd) { bd = dd; best = &g; }
+        }
+        if (best) {
+            GQuat q;
+            if (look_quat(g_campos, best->head, q) && M_setRot) {
+                void* a[1] = { &q };
+                il2_call(M_setRot, ctr, a);
+            }
+        }
+    }
+
+    g_heroes = std::move(out);
+}
+
+static void gm_tick_main(void) {
+    if (![NSThread isMainThread]) return;
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
+
+    // 1) initialize the engine (il2cpp + UnityEngine + Camera). Drone works after this.
+    if (!g_inited) {
+        double now = CFAbsoluteTimeGetCurrent();
+        if (now - g_lastBoot < 3.0) return;
+        g_lastBoot = now;
+        il2_init();
+        return;
+    }
+
+    // 2) engine is live: camera + drone + esp run every tick, regardless of ESP discovery
+    gm_frame();
+
+    // 3) build / rebuild hero candidate list when needed
+    double now = CFAbsoluteTimeGetCurrent();
+    if (!g_locked && g_cands_ready && g_rounds >= 1 && g_rescans < 6) {
+        g_rounds = 0;
+        g_rescans++;
+        g_scans = 0;
+        g_state = 1;
+        g_stage = "rescan";
+        g_cands_ready = false;
+    }
+    if (!g_cands_ready) {
+        double iv = g_scans >= 15 ? 8.0 : 4.0;
+        if (now - g_lastDiscover > iv) {
+            g_lastDiscover = now;
+            discover();
+        }
+    }
+}
+
+// ---------------- overlay ----------------
+@interface GView : UIView @end
+@implementation GView
+- (void)drawRect:(CGRect)rect {
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    if (!c) return;
+
+    UIFont* f = [UIFont fontWithName:@"Menlo" size:10];
+    if (!f) f = [UIFont boldSystemFontOfSize:10];
+    NSDictionary* at = @{ NSFontAttributeName: f,
+                          NSForegroundColorAttributeName: [UIColor colorWithRed:0.45f green:1.f blue:0.45f alpha:1.f] };
+
+    char info[768];
+    if (g_inited) {
+        snprintf(info, sizeof(info),
+                 "V6 %s\ncls:%s [%d/%zu] L:%d\nn:%d val:%d inf:%d vis:%d\ncam:%d units:%s fov:%.0f nf:%.0f\nobjs:%d enum:%d cands:%zu r:%d\nesp:%d drone:%d zoom:%.1f\nhp:%zu name:%zu",
+                 g_stage.c_str(),
+                 cname(g_heroCls).c_str(), g_candIdx + 1, g_cands.size(), g_locked ? 1 : 0,
+                 g_objcount, g_validCount, g_infrontCount, g_visCount,
+                 g_camok ? 1 : 0, g_cmUnits ? "cm" : "m", g_camfov, g_nativeFov,
+                 g_totalObjs, g_enumMode, g_cands.size(), g_rescans,
+                 pref("TIFFANY_esp_enable", false) ? 1 : 0,
+                 pref("TIFFANY_drone_enable", false) ? 1 : 0,
+                 preff("TIFFANY_drone_zoom", 1.6f),
+                 O_hp, O_name);
+    } else {
+        snprintf(info, sizeof(info), "V6 %s\nimg:%d objs:%d enum:%d s:%d",
+                 g_stage.c_str(), g_imgCount, g_totalObjs, g_enumMode, g_scans);
+    }
+    NSString* ls = [NSString stringWithUTF8String:info];
+    CGSize lsz = [ls sizeWithAttributes:at];
+    CGContextSetRGBFillColor(c, 0, 0, 0, 0.65);
+    CGContextFillRect(c, CGRectMake(4, 4, lsz.width + 10, lsz.height + 10));
+    [ls drawAtPoint:CGPointMake(9, 9) withAttributes:at];
+
+    double now = CFAbsoluteTimeGetCurrent();
+    bool showPages = !g_diag.empty() && (g_state < 2 || (now - g_t0 < 60.0));
+    if (showPages) {
+        int per = 8;
+        int total = (int)g_diag.size();
+        int pages = (total + per - 1) / per;
+        if (pages < 1) pages = 1;
+        double t = now - g_t0;
+        int page = pages ? (int)((long long)(t / 3.0) % pages) : 0;
+        NSMutableString* s = [NSMutableString stringWithFormat:@"[%d/%d] %s\n", page + 1, pages, g_stage.c_str()];
+        for (int i = page * per; i < (page + 1) * per && i < total; ++i)
+            [s appendFormat:@"%s\n", g_diag[i].c_str()];
+        CGSize sz = [s sizeWithAttributes:at];
+        CGContextSetRGBFillColor(c, 0, 0, 0, 0.6);
+        CGContextFillRect(c, CGRectMake(4, 4 + lsz.height + 12, sz.width + 8, sz.height + 8));
+        [s drawAtPoint:CGPointMake(8, 4 + lsz.height + 16) withAttributes:at];
+    }
+
+    if (!pref("TIFFANY_esp_enable", false)) return;
+    bool box = pref("TIFFANY_esp_box", true);
+    bool nm  = pref("TIFFANY_esp_name", true);
+    bool hp  = pref("TIFFANY_esp_health", true);
+    bool ds  = pref("TIFFANY_esp_distance", true);
+    bool ln  = pref("TIFFANY_esp_lines", true);
+    CGFloat W = rect.size.width, H = rect.size.height;
+    for (auto& g : g_heroes) {
+        if (!g.vis) continue;
+        CGFloat x1 = g.hnx * W, y1 = g.hny * H;
+        CGFloat x2 = g.fnx * W, y2 = g.fny * H;
+        CGFloat top = MIN(y1, y2), bot = MAX(y1, y2);
+        CGFloat h = bot - top;
+        if (h < 10) { bot = top + 10; h = 10; }       // guarantee a visible box
+        CGFloat cx = (x1 + x2) * 0.5f;
+        CGFloat w = MAX(h * 0.45f, 16.f);
+        CGFloat lx = cx - w * 0.5f;
+        if (box) {
+            CGContextSetLineWidth(c, 1.5);
+            CGContextSetRGBStrokeColor(c, 1, 1, 1, .9);
+            CGContextStrokeRect(c, CGRectMake(lx, top, w, h));
+        }
+        if (hp) {
+            CGFloat hh = h * MIN(1.f, MAX(0.f, g.hp / 100.f));
+            CGContextSetRGBFillColor(c, 0, 0, 0, .55);
+            CGContextFillRect(c, CGRectMake(lx - 8, top, 3, h));
+            CGContextSetRGBFillColor(c, 0, 1, 0, .95);
+            CGContextFillRect(c, CGRectMake(lx - 8, top + (h - hh), 3, hh));
+        }
+        if (ln) {
+            CGContextSetRGBStrokeColor(c, 1, 1, 1, .25);
+            CGContextSetLineWidth(c, 1);
+            CGContextMoveToPoint(c, W * .5f, H);
+            CGContextAddLineToPoint(c, cx, bot);
+            CGContextStrokePath(c);
+        }
+        if (nm && !g.name.empty()) {
+            NSString* s = [NSString stringWithUTF8String:g.name.c_str()];
+            if (s) [s drawAtPoint:CGPointMake(lx, top - 15)
+                    withAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:11],
+                                      NSForegroundColorAttributeName: [UIColor whiteColor] }];
+        }
+        if (ds) {
+            NSString* s = [NSString stringWithFormat:@"%dM", (int)g.dist];
+            [s drawAtPoint:CGPointMake(lx, top - 28)
+             withAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:10],
+                               NSForegroundColorAttributeName: [UIColor yellowColor] }];
+        }
+    }
+}
+@end
+
+@interface GLayer : NSObject
+@property (nonatomic, strong) UIWindow* win;
+@property (nonatomic, strong) GView* view;
+@property (nonatomic, strong) CADisplayLink* link;
+@end
+
+@implementation GLayer
++ (instancetype)shared {
+    static GLayer* s;
+    static dispatch_once_t o;
+    dispatch_once(&o, ^{ s = [[GLayer alloc] init]; });
+    return s;
+}
+- (UIWindow*)findWin {
+    if (@available(iOS 13.0, *)) {
+        for (UIScene* sc in [UIApplication sharedApplication].connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]] &&
+                sc.activationState == UISceneActivationStateForegroundActive) {
+                UIWindowScene* ws = (UIWindowScene*)sc;
+                for (UIWindow* w in ws.windows) if (w.isKeyWindow) return w;
+                return ws.windows.firstObject;
+            }
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [UIApplication sharedApplication].windows.firstObject;
+#pragma clang diagnostic pop
+}
+- (void)start {
+    if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
+    UIWindow* w = [self findWin];
+    if (!w) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self start]; });
+        return;
+    }
+    if (self.win != w) {
+        [self.view removeFromSuperview];
+        self.win = w;
+        self.view = [[GView alloc] initWithFrame:w.bounds];
+        self.view.backgroundColor = [UIColor clearColor];
+        self.view.opaque = NO;
+        self.view.userInteractionEnabled = NO;
+        self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [w addSubview:self.view];
+        if (!self.link) {
+            self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+            [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+    }
+    self.view.frame = self.win.bounds;
+    [self.win bringSubviewToFront:self.view];
+}
+- (void)tick:(CADisplayLink*)l {
+    CGRect b = self.view.bounds;
+    CGFloat sc = [UIScreen mainScreen].nativeScale;
+    if (b.size.width > 0 && b.size.height > 0) {
+        g_scale = sc > 0 ? sc : 2;
+        g_scrW = (int)(b.size.width * g_scale);
+        g_scrH = (int)(b.size.height * g_scale);
+    }
+    gm_tick_main();
+    [self.view setNeedsDisplay];
+}
+@end
+
+__attribute__((constructor))
+static void GLayerBoot(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [[GLayer shared] start];
+        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer* t) {
+            [[GLayer shared] start];
+        }];
+    });
+}
+
+// ===== TIFFANY END v6 OK : agar ye line dikhe to poora file save hua hai =====
