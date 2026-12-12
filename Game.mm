@@ -290,7 +290,11 @@ static std::string rd_name(uintptr_t str);   // fwd: defined in the frame sectio
 // soldier, siege, lane unit. Hero classes/models are named after the hero.
 static bool creep_name(const std::string& s) {
     return ci(s, "creep") || ci(s, "minion") || ci(s, "soldier") ||
-           ci(s, "siege") || ci(s, "laneunit") || ci(s, "lane_unit");
+           ci(s, "siege") || ci(s, "laneunit") || ci(s, "lane_unit") ||
+           ci(s, "turtle") || ci(s, "lord") || ci(s, "jungle") ||
+           ci(s, "monster") || ci(s, "crab") || ci(s, "golem") ||
+           ci(s, "wolf") || ci(s, "wild") || ci(s, "scuttler") ||
+           ci(s, "animal") || ci(s, "beast");
 }
 static std::string go_name(IL2Obj* comp) {
     if (!comp || !M_getGO || !M_objName) return "";
@@ -713,6 +717,7 @@ static bool g_camok = false;
 static bool g_cmUnits = true;
 static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
 static int g_childUnits = 0;      // units found through the transform hierarchy (enemies included)
+static std::vector<GHero> g_stratHeroes;  // FIX (lag): strategy results cached between throttled scans
 static int g_strat = 0;           // which strategy is working (sticky = no jumping boxes)
 static double g_stratT = 0;
 static int g_scrW = 0, g_scrH = 0;
@@ -1379,6 +1384,10 @@ static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     return added;
 }
 
+static std::map<void*, GVec3> g_rendPos;
+static std::map<void*, float> g_rendMoved;
+static float g_rendSMin = 9.f, g_rendSMax = 0.f;   // scale probe (logged in diag)
+
 // Strategy 5: RENDERERS. An enemy hero cannot be drawn on screen without a skinned mesh,
 // so every hero model in the scene is found through SkinnedMeshRenderer instances.
 static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
@@ -1386,6 +1395,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     if (!cam || !M_getTr || !M_getPos) return 0;
     IL2Class* k = K_skinned;
     if (!k) return 0;
+    g_rendSMin = 9.f; g_rendSMax = 0.f;
     int c = 0;
     IL2Obj* a = find_all(type_of(k), &c);
     if (c <= 0) return 0;
@@ -1408,6 +1418,27 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
         if (p.x == 0 && p.y == 0 && p.z == 0) continue;
         if (creep_name(go_name(o))) continue;   // FIX (ESP): no boxes/lines on creeps
+        {   // FIX (training): units that have NEVER moved (AI-off bots standing
+            // at spawn, lobby showroom models) get no box. Once a unit has truly
+            // moved -- match heroes, AI-on bots -- it stays tracked.
+            auto itm = g_rendPos.find((void*)o);
+            float mv = 0.f;
+            if (itm != g_rendPos.end()) {
+                float mdx = p.x - itm->second.x, mdy = p.y - itm->second.y, mdz = p.z - itm->second.z;
+                mv = sqrtf(mdx * mdx + mdy * mdy + mdz * mdz);
+            }
+            float tel = g_cmUnits ? 5000.f : 50.f;
+            if (mv > 0.0001f && mv < tel) g_rendMoved[(void*)o] += mv;
+            g_rendPos[(void*)o] = p;
+            if (g_rendMoved[(void*)o] < (g_cmUnits ? 30.f : 0.3f)) continue;
+        }
+        if (M_getScale) {   // scale probe for the diag line (creep-size tell)
+            GVec3 sc = bx_vec(il2_call(M_getScale, tr, nullptr));
+            if (sc.y > 0.01f && sc.y < 99.f) {
+                if (sc.y < g_rendSMin) g_rendSMin = sc.y;
+                if (sc.y > g_rendSMax) g_rendSMax = sc.y;
+            }
+        }
         if (haveSelf) {
             float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
             if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
@@ -1443,7 +1474,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         added++;
     }
     if (added > 0) {
-        char b[32]; snprintf(b, sizeof(b), "R%d/%d", added, c);
+        char b[48]; snprintf(b, sizeof(b), "R%d/%d s%.2f-%.2f", added, c, g_rendSMin > g_rendSMax ? 0.f : g_rendSMin, g_rendSMax);
         g_unitDiag = b;
     }
     return added;
@@ -1620,6 +1651,14 @@ static void gm_frame(void) {
         // extra/named/field/moving/view were defined but never called, so if
         // the class-family test failed, ESP silently drew nothing forever.
         // Cheap-to-expensive order; each is internally capped and early-outs.
+        // FIX (lag): the strategy chain (FindObjectsOfType over the whole scene)
+        // runs every 3rd frame; between scans cached units are reused and
+        // re-merged, so tracking continues at 30Hz while scan cost drops ~3x.
+        static int s_scanTick = 0;
+        bool doScan = (++s_scanTick % 3 == 0) || g_stratHeroes.empty();
+        std::vector<GVec3> baseFeet;
+        for (auto& hh : out) baseFeet.push_back(hh.feet);
+        if (doScan) {
         if (haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh);
         if (nG == 0) nR = field_units(cam, sp, haveSp, out, sw, sh);          // hp-field classes, skips self itself
         if (nG == 0 && nR == 0) nR = named_units(cam, selfTr, out, sw, sh);   // hero-named class family
@@ -1631,6 +1670,10 @@ static void gm_frame(void) {
         if (nG == 0 && nR == 0) nR = renderer_units(cam, sp, false, out, sw, sh);
         if (nG == 0 && nR == 0) nR = moving_units(cam, sp, haveSp, out, sw, sh);
         ex = nG + nR;
+        } else {
+            out.insert(out.end(), g_stratHeroes.begin(), g_stratHeroes.end());
+            ex = (int)g_stratHeroes.size();
+        }
 
         // merge the duplicates (the same unit found by several strategies)
         if (ex > 0) {
@@ -1675,6 +1718,15 @@ static void gm_frame(void) {
                 keep.push_back(hh);
             }
             out.swap(keep);
+            if (doScan) {   // FIX (lag): cache strategy-only units for off-scan frames
+                g_stratHeroes.clear();
+                for (auto& hh : out) {
+                    bool fromBase = false;
+                    for (auto& bf : baseFeet)
+                        if (bf.x == hh.feet.x && bf.y == hh.feet.y && bf.z == hh.feet.z) { fromBase = true; break; }
+                    if (!fromBase) g_stratHeroes.push_back(hh);
+                }
+            }
         }
     }
 
@@ -1726,6 +1778,10 @@ static void gm_frame(void) {
 static void gm_tick_main(void) {
     if (![NSThread isMainThread]) return;
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    // FIX (lag): full frame logic at 30Hz instead of 60. Drone/ESP stay smooth
+    // enough for a MOBA; the heavy FindObjectsOfType scans halved outright.
+    static int s_fr = 0;
+    if ((++s_fr & 1) == 0) return;
     if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
 
     // 1) initialize the engine (il2cpp + UnityEngine + Camera). Drone works after this.
@@ -1933,6 +1989,9 @@ static double g_touchT0 = 0;
     }
 
     if (!pref("TIFFANY_esp_enable", false)) return;
+    // FIX (glitch): boxes/lines ONLY in battle. Lobby/menu cameras project
+    // showroom models as "visible units" -- that was the random lobby boxes.
+    if (!inMatch) return;
     // ESP ON => always draw whatever is visible for the selected class (no lock gating)
     bool box = pref("TIFFANY_esp_box", true);
     bool nm  = pref("TIFFANY_esp_name", true);
@@ -2051,7 +2110,14 @@ static double g_touchT0 = 0;
             [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         }
     }
-    self.view.frame = self.win.bounds;
+    // FIX (glitch): do NOT force-reset the frame every second -- that fought
+    // the game's own reshape during touch-swipe/rotation and broke the aspect.
+    // Only resize when the window bounds actually changed.
+    static CGRect s_lastB = {{0,0},{0,0}};
+    if (!CGRectEqualToRect(s_lastB, self.win.bounds)) {
+        s_lastB = self.win.bounds;
+        self.view.frame = self.win.bounds;
+    }
     [self.win bringSubviewToFront:self.view];
 }
 - (void)tick:(CADisplayLink*)l {
