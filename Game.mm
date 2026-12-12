@@ -990,6 +990,99 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     return added;
 }
 
+// Strategy 4: units MOVE. Scan every live object, and keep the ones that keep moving while
+// staying on our ground level - that is exactly what heroes do (UI/managers never move).
+// Fresh object list every frame (no cached object pointers) => safe.
+static std::map<void*, GVec3> g_unitPos;
+static std::map<void*, float> g_unitMoved;
+
+static int moving_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
+                        std::vector<GHero>& out, int sw, int sh) {
+    if (!cam || !M_getTr || !M_getPos) return 0;
+    int cnt = 0;
+    IL2Obj* arr = find_all(g_objType, &cnt);
+    if (cnt <= 0) return 0;
+
+    float heroH  = g_cmUnits ? 180.f : 1.8f;
+    float tolSelf = g_cmUnits ? 150.f : 1.5f;
+    float nearY   = g_cmUnits ? 300.f : 3.f;      // heroes stand on the ground
+    float maxXZ   = g_cmUnits ? 6000.f : 60.f;
+    float needMove = g_cmUnits ? 40.f : 0.4f;
+
+    static int cursor = 0;
+    int win = cnt > 2000 ? 1500 : cnt;             // rotate over big scenes (training)
+    int start = cnt > 2000 ? cursor : 0;
+
+    int added = 0;
+    std::vector<GVec3> seen;
+    for (int n = 0; n < win && added < 20; ++n) {
+        int i = cnt > 2000 ? (start + n) % cnt : n;
+        IL2Obj* o = il2_at((IL2Array*)arr, i);
+        if (!o) continue;
+        IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
+        if (!k) continue;
+        std::string nm = cname(k);
+        if (engine_base(nm)) continue;
+        if (K_comp && !is_component(k)) continue;
+        IL2Obj* tr = il2_call(M_getTr, o, nullptr);
+        if (!tr) continue;
+        GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
+        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+
+        auto it = g_unitPos.find((void*)o);
+        if (it != g_unitPos.end()) {
+            float dx = p.x - it->second.x, dy = p.y - it->second.y, dz = p.z - it->second.z;
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            float tel = g_cmUnits ? 5000.f : 50.f;
+            if (d > 0.0001f && d < tel) g_unitMoved[(void*)o] += d;
+        }
+        g_unitPos[(void*)o] = p;
+
+        if (g_unitMoved[(void*)o] < needMove) continue;
+        if (haveSelf) {
+            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+            if (fabsf(dy) > nearY) continue;                    // projectiles / effects
+            if (sqrtf(dx * dx + dz * dz) > maxXZ) continue;     // far side of the map
+            if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
+        }
+        bool dup = false;
+        for (size_t s = 0; s < seen.size(); ++s) {
+            float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
+            if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
+        }
+        if (dup) continue;
+        seen.push_back(p);
+
+        GHero g;
+        g.feet = p;
+        g.head = GVec3{ p.x, p.y + heroH, p.z };
+        g.hp = 100.f;
+        g.name.clear();
+        float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
+        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
+        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
+        float fnx, fny, hnx, hny;
+        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+        if (okf) g_infrontCount++;
+        if (okf && okh) {
+            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
+            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                g.vis = true; g_visCount++;
+            }
+        }
+        out.push_back(g);
+        added++;
+    }
+    if (cnt > 2000) cursor = (start + win) % cnt;
+    if (added > 0) {
+        char b[32];
+        snprintf(b, sizeof(b), "M%d/%d", added, cnt);
+        g_unitDiag = b;
+    }
+    return added;
+}
+
 static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
     float L = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -1147,6 +1240,7 @@ static void gm_frame(void) {
         int ex = extra_units(cam, selfTr, out, sw, sh);
         if (ex <= 0) ex = named_units(cam, selfTr, out, sw, sh);          // class-name search
         if (ex <= 0 && haveSp) ex = field_units(cam, sp, haveSp, out, sw, sh);  // hp-field search
+        if (ex <= 0 && haveSp) ex = moving_units(cam, sp, haveSp, out, sw, sh); // movement search
         if (ex > 0) {
             g_childUnits = ex;
             // drop the box on ourselves (the unit list contains us too)
