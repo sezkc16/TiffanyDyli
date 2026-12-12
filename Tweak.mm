@@ -1,53 +1,3 @@
-#import <UIKit/UIKit.h>
-#import <QuartzCore/QuartzCore.h>
-#import <objc/runtime.h>
-#import <zlib.h>
-
-// TIFFANY — LOCAL UI v0.4 (single file)
-// Floating "T" button -> panel like the screenshot. Everything local:
-// Apply only saves a choice in NSUserDefaults. No internet.
-
-static UIColor *C(uint32_t h){return [UIColor colorWithRed:((h>>16)&255)/255.0 green:((h>>8)&255)/255.0 blue:(h&255)/255.0 alpha:1];}
-static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:s weight:UIImageSymbolWeightSemibold]];}
-// Skin pack hosted on GitHub (upload Skins/Alucard_Star_Wars.zip to the repo)
-static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/sezkc16/TiffanyDyli/main/Skins/Alucard%20Star%20Wars%20by%20Toji_iOS.zip";
-@interface Tiff : NSObject
-@property (nonatomic,strong) UIWindow *win;
-@property (nonatomic,strong) UIButton *floatBtn,*restoreBtn,*closeBtn;
-@property (nonatomic,strong) UIView *panel,*side,*content,*gridBox;
-@property (nonatomic,strong) UIScrollView *grid,*sideScroll;
-@property (nonatomic,strong) UILabel *sub,*status;
-@property (nonatomic,strong) UITextField *search;
-@property (nonatomic,strong) NSArray *menu;
-@property (nonatomic,strong) NSMutableArray *sideBtns;
-@property (nonatomic,assign) NSInteger sec;
-@property (nonatomic,strong) NSString *q;
-@property (nonatomic,assign) BOOL show,installed;
-@property (nonatomic,strong) UITextField *licenseField;
-@property (nonatomic,strong) UILabel *licenseStatus;
-// method declarations (silences -Wobjc-method-access, needed when a
-// method is messagesent before its definition further down the file)
-- (void)rotated; - (UIWindow*)findWin; - (void)install; - (void)tryInstall:(NSInteger)n;
-- (void)makeFloat; - (void)dragFloat:(UIPanGestureRecognizer*)g; - (void)tapFloat;
-- (CGFloat)sideW; - (void)layout; - (void)makePanel; - (void)makeSide;
-- (void)sideStyles; - (void)sideTap:(UIButton*)b; - (void)close; - (void)showPanelBy:(BOOL)show;
-- (void)toast:(NSString*)text; - (NSString*)title; - (NSString*)heroName;
-- (NSString*)key:(NSString*)skin; - (void)build;
-- (void)searchChanged:(UITextField*)f; - (void)fillGrid;
-- (void)applyTap:(UIButton*)b; - (void)restoreAll;
-- (BOOL)isImportSection; - (NSString*)importFolder; - (NSArray*)importedFiles;
-- (void)fillImported;
-- (UIView*)importCard:(NSString*)file w:(CGFloat)w h:(CGFloat)h idx:(NSInteger)idx;
-- (void)buildSettingsInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
-- (UIView*)settingsSwitchRowY:(CGFloat)y width:(CGFloat)cw title:(NSString*)title subtitle:(NSString*)subtitle on:(BOOL)on action:(SEL)sel;
-- (void)streamerToggled:(UISwitch*)sw; - (void)hapticsToggled:(UISwitch*)sw;
-- (void)opacityChanged:(UISlider*)sl; - (void)activateLicenseTapped:(UIButton*)btn;
-- (void)threeFingerTapped:(UITapGestureRecognizer*)g;
-- (void)buildESPInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
-- (void)buildAimInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
-- (void)espToggled:(UISwitch*)sw; - (void)aimToggled:(UISwitch*)sw;
-- (void)aimFovChanged:(UISlider*)sl; - (void)aimSmoothChanged:(UISlider*)sl;
-- (void)aimPartChanged:(UISegmentedControl*)sc;
 - (void)buildDroneInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
 - (void)droneToggled:(UISwitch*)sw; - (void)droneZoomChanged:(UISlider*)sl; - (void)droneFovChanged:(UISlider*)sl;
 - (UIView*)makePackCardWithWidth:(CGFloat)w height:(CGFloat)h;
@@ -57,6 +7,7 @@ static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/se
 - (BOOL)extractPackAtPath:(NSString*)zipPath toFolder:(NSString*)destDir error:(NSString**)outErr;
 - (NSString*)packRelativePath:(NSString*)name;
 - (NSString*)findGameAssetsRoot;
+- (NSArray*)findAllGameAssetsRoots;
 - (NSInteger)replacePackFilesFromDir:(NSString*)packDir gameRoot:(NSString*)root;
 - (void)restorePackFiles;
 @end
@@ -198,3 +149,52 @@ static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/se
     [b addTarget:self action:@selector(sideTap:) forControlEvents:UIControlEventTouchUpInside];
     [ss addSubview:b];[self.sideBtns addObject:b];y+=44;
   }
+  ss.contentSize=CGSizeMake(200,self.menu.count*44+12);
+  UIButton *r=[UIButton buttonWithType:UIButtonTypeCustom];
+  r.backgroundColor=[C(0x3B1114)colorWithAlphaComponent:0.55];r.layer.cornerRadius=10;
+  r.layer.borderWidth=1.5;r.layer.borderColor=C(0xFF4D4D).CGColor;
+  [r setTitle:@"Restore All" forState:UIControlStateNormal];
+  [r setTitleColor:C(0xFF6B6B) forState:UIControlStateNormal];
+  r.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  [r addTarget:self action:@selector(restoreAll) forControlEvents:UIControlEventTouchUpInside];
+  self.restoreBtn=r;[s addSubview:r];
+  [self sideStyles];
+}
+- (void)sideStyles{
+  for(NSInteger i=0;i<(NSInteger)self.sideBtns.count;i++){
+    UIButton *b=self.sideBtns[i];BOOL sel=(i==self.sec);
+    b.backgroundColor=sel?C(0x3A2F10):[UIColor clearColor];
+    [b setTitleColor:sel?C(0xFFD84D):C(0xE5E5EA) forState:UIControlStateNormal];
+  }
+}
+- (void)sideTap:(UIButton*)b{self.sec=b.tag;self.q=@"";[self sideStyles];[self build];}
+- (void)close{[self showPanelBy:NO];}
+- (void)showPanelBy:(BOOL)show{
+  if(!self.panel){[self makePanel];if(!self.panel)return;}
+  self.show=show;self.panel.hidden=!show;
+  if(show){[self layout];[self build];[self.win bringSubviewToFront:self.panel];[self.win bringSubviewToFront:self.floatBtn];}
+}
+- (void)toast:(NSString*)text{
+  CGFloat pw=self.panel.bounds.size.width,ph=self.panel.bounds.size.height;
+  self.status.text=text;self.status.frame=CGRectMake(pw/2-190,ph-58,380,38);
+  [self.panel bringSubviewToFront:self.status];
+  [UIView animateWithDuration:0.15 animations:^{self.status.alpha=1;}];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2.0*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+    [UIView animateWithDuration:0.25 animations:^{self.status.alpha=0;}];
+  });
+}
+- (NSString*)title{
+  return @[@"Hero Skins",@"Recall Effects",@"Drone View",@"Elimination Effects",@"ESP",@"Aim Assist",@"Settings"][self.sec];
+}
+- (NSString*)heroName{return self.menu[self.sec];}
+- (NSString*)key:(NSString*)skin{return [NSString stringWithFormat:@"TIFFANY_%ld_%@_%@",(long)self.sec,[self heroName],skin];}
+- (void)build{
+  for(UIView *v in [NSArray arrayWithArray:self.content.subviews])[v removeFromSuperview];
+  self.grid=nil;self.gridBox=nil;self.search=nil;self.sub=nil;
+  CGFloat cw=self.content.bounds.size.width,ch=self.content.bounds.size.height;
+  if(cw<=0){cw=self.panel.bounds.size.width-[self sideW];ch=self.panel.bounds.size.height;}
+  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(18,10,cw-80,24)];
+  t.text=[self title];t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+  [self.content addSubview:t];
+  if(self.sec==2){[self buildDroneInContent:self.content width:cw height:ch];return;}
+  if(self.sec==4){[self buildESPInContent:self.content width:cw height:ch];return;}
