@@ -1,2017 +1,949 @@
 #import <UIKit/UIKit.h>
-#import <Foundation/Foundation.h>
-#include <dlfcn.h>
-#include <mach/mach.h>
-#include <cmath>
-#include <cstdarg>
-#include <cstdio>
-#include <cstring>
-#include <cctype>
-#include <string>
-#include <vector>
-#include <map>
-#include <algorithm>
-
-// TIFFANY game module v6
-// - ESP projection via Camera.WorldToViewportPoint (normalized 0..1 coords)
-// - unit auto-detect (cm vs m) -> correct head height + distance
-// - minimum box height so boxes are always visible even if units are off
-// - richer on-screen stats: n (objects) / val (valid) / inf (in front) / vis (on screen)
-// - per-candidate hp/name field offsets
-// - drone: native fov captured at enable, restored at disable, zoom 1.6x = normal
-
-typedef struct { float x, y, z; } GVec3;
-typedef struct { float x, y, z, w; } GQuat;
-
-static bool g_rd(uintptr_t a, void* o, size_t n) {
-    if (!a || !n) return false;
-    vm_size_t got = 0;
-    return vm_read_overwrite(mach_task_self(), (vm_address_t)a,
-                             (mach_vm_size_t)n, (mach_vm_address_t)o, &got) == KERN_SUCCESS && got == n;
-}
-template <typename T> static T g_get(uintptr_t a) { T v{}; g_rd(a, &v, sizeof(T)); return v; }
-
-// ---------------- il2cpp ----------------
-typedef void IL2Domain; typedef void IL2Image; typedef void IL2Class; typedef void IL2Obj;
-typedef void IL2Type; typedef void IL2Method; typedef void IL2Field; typedef void IL2Array;
-
-typedef IL2Domain* (*f_dom)(void);
-typedef const void** (*f_asm)(IL2Domain*, size_t*);
-typedef IL2Image* (*f_img)(const void*);
-typedef const char* (*f_imgname)(IL2Image*);
-typedef IL2Class* (*f_cls)(IL2Image*, const char*, const char*);
-typedef const char* (*f_clsname)(IL2Class*);
-typedef IL2Class* (*f_objcls)(IL2Obj*);
-typedef IL2Field* (*f_field)(IL2Class*, const char*);
-typedef size_t (*f_foff)(IL2Field*);
-typedef IL2Type* (*f_ctype)(IL2Class*);
-typedef IL2Obj* (*f_tobj)(IL2Type*);
-typedef IL2Method* (*f_meth)(IL2Class*, const char*, int);
-typedef IL2Obj* (*f_invoke)(const IL2Method*, void*, void**, IL2Obj**);
-typedef IL2Domain* (*f_attach)(IL2Domain*);
-typedef IL2Class* (*f_parent)(IL2Class*);
-typedef size_t (*f_imgcount)(IL2Image*);
-typedef IL2Class* (*f_imgclass)(IL2Image*, size_t);
-
-static f_dom P_dom; static f_asm P_asm; static f_img P_img; static f_imgname P_imgname;
-static f_imgcount P_imgcount; static f_imgclass P_imgclass;
-static f_cls P_cls; static f_clsname P_clsname; static f_objcls P_objcls;
-static f_field P_field; static f_foff P_foff; static f_ctype P_ctype; static f_tobj P_tobj;
-static f_meth P_meth; static f_invoke P_invoke; static f_attach P_attach; static f_parent P_parent;
-static IL2Domain* g_domain = nullptr;
-
-#define LD(f, n) f = (decltype(f))dlsym(RTLD_DEFAULT, n)
-
-static bool il2_load(void) {
-    LD(P_dom, "il2cpp_domain_get");
-    LD(P_asm, "il2cpp_domain_get_assemblies");
-    LD(P_img, "il2cpp_assembly_get_image");
-    LD(P_imgname, "il2cpp_image_get_name");
-    LD(P_cls, "il2cpp_class_from_name");
-    LD(P_clsname, "il2cpp_class_get_name");
-    LD(P_objcls, "il2cpp_object_get_class");
-    LD(P_field, "il2cpp_class_get_field_from_name");
-    LD(P_foff, "il2cpp_field_get_offset");
-    LD(P_ctype, "il2cpp_class_get_type");
-    LD(P_tobj, "il2cpp_type_get_object");
-    LD(P_meth, "il2cpp_class_get_method_from_name");
-    LD(P_invoke, "il2cpp_runtime_invoke");
-    LD(P_attach, "il2cpp_thread_attach");
-    LD(P_parent, "il2cpp_class_get_parent");
-    LD(P_imgcount, "il2cpp_image_get_class_count");
-    LD(P_imgclass, "il2cpp_image_get_class");
-    if (!P_dom || !P_asm || !P_img || !P_cls || !P_meth || !P_invoke) return false;
-    g_domain = P_dom();
-    if (g_domain && P_attach) P_attach(g_domain);
-    return g_domain != nullptr;
-}
-
-static int il2_len(IL2Array* a) { return a ? (int)g_get<int32_t>((uintptr_t)a + 0x18) : 0; }
-static IL2Obj* il2_at(IL2Array* a, int i) {
-    return a ? (IL2Obj*)g_get<uintptr_t>((uintptr_t)a + 0x20 + 8 * (uintptr_t)i) : nullptr;
-}
-static IL2Obj* il2_call(IL2Method* m, void* obj, void** p) {
-    if (!m) return nullptr;
-    IL2Obj* e = nullptr;
-    IL2Obj* r = P_invoke(m, obj, p, &e);
-    return e ? nullptr : r;
-}
-
-// ---------------- state ----------------
-static IL2Image* g_core = nullptr;
-static IL2Class *K_obj = nullptr, *K_comp = nullptr, *K_tr = nullptr, *K_cam = nullptr;
-static IL2Class *K_skinned = nullptr, *K_anim = nullptr;
-static IL2Method *M_getTr = nullptr, *M_getPos = nullptr, *M_setRot = nullptr, *M_getRot = nullptr;
-static IL2Method *M_trKids = nullptr, *M_trChild = nullptr, *M_trParent = nullptr;
-static IL2Method *M_camMain = nullptr, *M_camAll = nullptr, *M_camGetFov = nullptr, *M_camSetFov = nullptr;
-static IL2Method *M_camW2VP = nullptr;
-static IL2Method *M_find = nullptr, *M_findBy = nullptr;
-static IL2Obj* g_objType = nullptr;
-static IL2Class* g_heroCls = nullptr;
-static IL2Obj* g_heroType = nullptr;
-static size_t O_hp = 0, O_maxhp = 0, O_name = 0;
-static int g_state = 0;
-static float g_nativeFov = 0;
-static float g_lastApplied = 0;
-static bool g_prevDrone = false;
-static double g_t0 = 0, g_lastBoot = 0;
-static int g_scans = 0;
-static int g_rescans = 0;
-static int g_rounds = 0;
-static bool g_locked = false;
-static bool g_confident = false;
-static bool g_manual = false;
-static bool g_inited = false;
-static bool g_cands_ready = false;
-static double g_lastDiscover = 0;
-
-static std::vector<IL2Class*> g_cands;
-static std::vector<int> g_candCount;
-static int g_candIdx = 0;
-static double g_candSince = 0;
-// movement tracking (needed by set_candidate below, so declared here)
-static int g_moveCount = 0;
-static double g_lastMoveTime = 0;
-static double g_lastVisTime = 0;
-static std::map<void*, GVec3> g_lastPos;
-static std::map<void*, float> g_moveAccum;
-static int g_imgCount = 0, g_totalObjs = 0, g_enumMode = 0;
-static IL2Class* K_res = nullptr;
-static IL2Method* M_resFind = nullptr;
-// named-class scan (searches every assembly for hero-like class names)
-static bool g_namedScanned = false;
-static std::vector<IL2Class*> g_namedCls;
-static std::vector<std::string> g_namedName;
-static std::vector<int> g_namedCount;
-static int g_namedPick = -1;
-static int g_namedPickRank = -1;
-// unit classes found by their FIELDS (hp) - works even when every hero has its own class
-static std::vector<IL2Class*> g_unitClasses;
-static std::map<IL2Class*, uintptr_t> g_hpOff;
-static std::vector<IL2Class*> g_rendCls;   // view/renderer classes (hero models)
-
-static std::string g_stage = "boot";
-static std::vector<std::string> g_diag;
-
-static void dlog(const char* fmt, ...) {
-    char buf[512];
-    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
-    if (g_diag.size() < 60) g_diag.push_back(std::string(buf));
-    NSLog(@"[TIFFANY] %s", buf);
-}
-
-static bool pref(const char* k, bool def) {
-    NSString* key = [NSString stringWithUTF8String:k];
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:key];
-    return v ? [[NSUserDefaults standardUserDefaults] boolForKey:key] : def;
-}
-static float preff(const char* k, float def) {
-    NSString* key = [NSString stringWithUTF8String:k];
-    return [[NSUserDefaults standardUserDefaults] objectForKey:key]
-           ? [[NSUserDefaults standardUserDefaults] floatForKey:key] : def;
-}
-static std::string lower(std::string s) {
-    for (auto& c : s) c = (char)tolower((unsigned char)c);
-    return s;
-}
-static bool ci(const std::string& s, const char* t) {
-    return lower(s).find(lower(std::string(t))) != std::string::npos;
-}
-static std::string cname(IL2Class* k) {
-    const char* n = (k && P_clsname) ? P_clsname(k) : nullptr;
-    return n ? std::string(n) : std::string("?");
-}
-static IL2Obj* type_of(IL2Class* k) {
-    if (!k || !P_ctype || !P_tobj) return nullptr;
-    IL2Type* t = P_ctype(k);
-    return t ? P_tobj(t) : nullptr;
-}
-// offset of an hp-ish field, walking up the parent classes (units may inherit it)
-static uintptr_t unit_field_off(IL2Class* k) {
-    if (!k || !P_field) return 0;
-    const char* hn[] = { "hp", "Hp", "HP", "health", "curHp", "HpValue", "mHp", "hpValue" };
-    IL2Class* c = k;
-    for (int g = 0; c && g < 8; ++g) {
-        for (int i = 0; i < 8; ++i) {
-            IL2Field* f = P_field(c, hn[i]);
-            if (f) return P_foff(f);
-        }
-        if (!P_parent) break;
-        c = P_parent(c);
-    }
-    return 0;
-}
-static bool is_component(IL2Class* k) {
-    if (!k) return false;
-    IL2Class* c = k;
-    int guard = 0;
-    while (c && guard++ < 64) {
-        if (c == K_comp) return true;
-        if (!P_parent) break;
-        c = P_parent(c);
-    }
-    return false;
-}
-static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
-    *count = 0;
-    if (!typeObj) return nullptr;
-    if (M_find) {
-        void* p[1] = { typeObj };
-        IL2Obj* a = il2_call(M_find, nullptr, p);
-        *count = il2_len((IL2Array*)a);
-        if (*count > 0) { g_enumMode = 1; return a; }
-    }
-    if (M_findBy) {
-        int32_t sm = 0;
-        void* p[2] = { typeObj, &sm };
-        IL2Obj* a = il2_call(M_findBy, nullptr, p);
-        *count = il2_len((IL2Array*)a);
-        if (*count > 0) { g_enumMode = 2; return a; }
-    }
-    if (M_resFind) {
-        void* p[1] = { typeObj };
-        IL2Obj* a = il2_call(M_resFind, nullptr, p);
-        *count = il2_len((IL2Array*)a);
-        if (*count > 0) { g_enumMode = 3; return a; }
-    }
-    return nullptr;
-}
-
-// ---------------- named class search ----------------
-// Unity engine internals: never draw on these (Transform=n=83 mystery solved)
-static bool engine_base(const std::string& nm) {
-    if (nm.empty()) return true;
-    return ci(nm, "transform") || ci(nm, "gameobject") || ci(nm, "monobehaviour") ||
-           ci(nm, "behaviour") || ci(nm, "component") || ci(nm, "renderer") ||
-           ci(nm, "collider") || ci(nm, "rigidbody") || ci(nm, "scene") ||
-           ci(nm, "prefab") || ci(nm, "canvas") || ci(nm, "camera") ||
-           ci(nm, "material") || ci(nm, "shader") || ci(nm, "texture") ||
-           ci(nm, "sprite") || ci(nm, "mesh") || ci(nm, "animation") ||
-           ci(nm, "pool") || ci(nm, "singleton") || ci(nm, "coroutine") ||
-           ci(nm, "scriptable") || ci(nm, "assetbundle") || ci(nm, "addressable");
-}
-
-// game-side junk we never want to draw on
-static bool junk_name(const std::string& nm) {
-    if (nm.empty() || engine_base(nm)) return true;
-    return ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") || ci(nm, "skin") ||
-           ci(nm, "manager") || ci(nm, "mgr") || ci(nm, "ui") || ci(nm, "text") ||
-           ci(nm, "audio") || ci(nm, "font") || ci(nm, "clip") ||
-           ci(nm, "loading") || ci(nm, "image") || ci(nm, "rect") ||
-           ci(nm, "particle") || ci(nm, "trail") || ci(nm, "vfx") || ci(nm, "flare") ||
-           ci(nm, "glow") || ci(nm, "bezier") || ci(nm, "util") || ci(nm, "script") ||
-           ci(nm, "profil") || ci(nm, "scan") || ci(nm, "animator") ||
-           ci(nm, "projectile") || ci(nm, "missile") || ci(nm, "bullet") || ci(nm, "skill") ||
-           ci(nm, "summon") || ci(nm, "damage") || ci(nm, "buff") || ci(nm, "aura") ||
-           ci(nm, "marker") || ci(nm, "cursor") || ci(nm, "indicator") || ci(nm, "guide") ||
-           ci(nm, "shadow") || ci(nm, "decal") || ci(nm, "sound") || ci(nm, "voice") ||
-           ci(nm, "joystick") || ci(nm, "arrow") || ci(nm, "ring") || ci(nm, "button") ||
-           ci(nm, "panel") || ci(nm, "window") || ci(nm, "layout") || ci(nm, "localize") ||
-           ci(nm, "spine") || ci(nm, "helper") || ci(nm, "timer") || ci(nm, "input") ||
-           ci(nm, "network") || ci(nm, "frame") || ci(nm, "module") || ci(nm, "system") ||
-           ci(nm, "tween") || ci(nm, "sendmessage") || ci(nm, "handler") || ci(nm, "entry") ||
-           ci(nm, "alpha") || ci(nm, "walker") || ci(nm, "proxy") || ci(nm, "wrapper") ||
-           ci(nm, "factory") || ci(nm, "builder") || ci(nm, "loader") || ci(nm, "updater") ||
-           ci(nm, "unity") || ci(nm, "video") || ci(nm, "native") || ci(nm, "playerentry");
-}
-
-// how hero-like a class name is (higher = more likely the thing we want boxes on)
-static int name_rank(const std::string& nm) {
-    if (nm.empty() || junk_name(nm)) return -1;
-    if (ci(nm, "basehero") || ci(nm, "herobase")) return 130;
-    if (ci(nm, "entityhero")) return 125;
-    if (ci(nm, "hero")) return 120;
-    if (ci(nm, "legend")) return 118;          // MLBB: BaseLegend = hero/actor class
-    if (ci(nm, "baseactor")) return 100;
-    if (ci(nm, "actor")) return 95;
-    if (ci(nm, "baseunit") || ci(nm, "combatunit") || ci(nm, "gameunit")) return 90;
-    if (ci(nm, "unit")) return 85;
-    if (ci(nm, "battleplayer")) return 80;
-    if (ci(nm, "player")) return 75;
-    if (ci(nm, "character")) return 70;
-    if (ci(nm, "soldier") || ci(nm, "creep")) return 40;
-    if (ci(nm, "minion")) return 35;
-    if (ci(nm, "monster")) return 30;
-    if (ci(nm, "turret") || ci(nm, "tower")) return 10;
-    return -1;
-}
-
-// walk every image/class once and remember the hero-like names
-static void scan_named_classes(void) {
-    g_namedScanned = true;
-    g_namedCls.clear(); g_namedName.clear(); g_namedCount.clear();
-    if (!g_domain || !P_asm || !P_imgcount || !P_imgclass) { dlog("named: enum missing"); return; }
-    size_t n = 0;
-    const void** asms = P_asm(g_domain, &n);
-    int keep = 0;
-    for (size_t i = 0; i < n; ++i) {
-        IL2Image* im = P_img(asms[i]);
-        if (!im) continue;
-        size_t cc = P_imgcount(im);
-        for (size_t c = 0; c < cc; ++c) {
-            IL2Class* k = P_imgclass(im, c);
-            if (!k) continue;
-            std::string nm = cname(k);
-            if (name_rank(nm) < 0) continue;
-            if (K_comp && !is_component(k)) continue;   // needs a Transform to be drawable
-            g_namedCls.push_back(k);
-            g_namedName.push_back(nm);
-            g_namedCount.push_back(0);
-            keep++;
-        }
-    }
-    // keep only the most hero-like names (bounds the per-scan object enumeration cost)
-    if (g_namedCls.size() > 24) {
-        std::vector<size_t> ord(g_namedCls.size());
-        for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
-        std::stable_sort(ord.begin(), ord.end(), [](size_t a, size_t b) {
-            return name_rank(g_namedName[a]) > name_rank(g_namedName[b]);
-        });
-        std::vector<IL2Class*> c2; std::vector<std::string> n2; std::vector<int> k2;
-        for (size_t i = 0; i < 24; ++i) {
-            c2.push_back(g_namedCls[ord[i]]);
-            n2.push_back(g_namedName[ord[i]]);
-            k2.push_back(0);
-        }
-        g_namedCls.swap(c2); g_namedName.swap(n2); g_namedCount.swap(k2);
-        keep = 24;
-    }
-    dlog("named: %d classes", keep);
-}
-
-// refresh live object counts + pick the best named class
-static void refresh_named(void) {
-    if (!g_namedScanned) scan_named_classes();
-    if (g_namedCls.empty()) { g_namedPick = -1; g_namedPickRank = -1; g_confident = false; return; }
-    int best = -1, bestScore = -100000;
-    for (size_t i = 0; i < g_namedCls.size(); ++i) {
-        int cnt = 0;
-        find_all(type_of(g_namedCls[i]), &cnt);
-        g_namedCount[i] = cnt;
-        if (cnt <= 0 || cnt > 200) continue;
-        int r = name_rank(g_namedName[i]);
-        int sc = r * 10;
-        // heroes: a handful of instances (1-12). minions/towers are many.
-        if (r >= 70) {
-            if (cnt >= 1 && cnt <= 12) sc += 40;
-            else if (cnt <= 30) sc += 10;
-        } else {
-            if (cnt > 12) sc += 5;
-        }
-        if (sc > bestScore) { bestScore = sc; best = (int)i; }
-    }
-    g_namedPick = best;
-    g_namedPickRank = best >= 0 ? name_rank(g_namedName[best]) : -1;
-    if (best < 0) g_confident = false;
-    for (size_t i = 0; i < g_namedName.size(); ++i) {
-        if (g_namedCount[i] > 0)
-            dlog("named #%zu %s n=%d%s", i, g_namedName[i].c_str(), g_namedCount[i],
-                 (int)i == g_namedPick ? " <=" : "");
-    }
-}
-
-// resolve hp / maxhp / name offsets for the active candidate class
-static void resolve_fields(void) {
-    O_hp = O_maxhp = O_name = 0;
-    if (!g_heroCls || !P_field) return;
-    const char* hn[] = { "hp", "health", "Hp", "HP", "HpValue", "curHp", "mHp", "hpValue", "HPValue" };
-    const char* mn[] = { "maxHp", "maxHealth", "max_hp", "HpMax", "hpMax", "mMaxHp", "MaxHp" };
-    const char* nn[] = { "name", "playerName", "heroName", "nickName", "Name", "mName" };
-    for (int i = 0; i < 9 && !O_hp; ++i) { IL2Field* f = P_field(g_heroCls, hn[i]); if (f) O_hp = P_foff(f); }
-    for (int i = 0; i < 7 && !O_maxhp; ++i) { IL2Field* f = P_field(g_heroCls, mn[i]); if (f) O_maxhp = P_foff(f); }
-    for (int i = 0; i < 6 && !O_name; ++i) { IL2Field* f = P_field(g_heroCls, nn[i]); if (f) O_name = P_foff(f); }
-}
-
-// ---------------- boot / discover ----------------
-static void write_diag(void) {
-    NSMutableString* s = [NSMutableString string];
-    [s appendFormat:@"stage: %s\n", g_stage.c_str()];
-    for (auto& l : g_diag) [s appendFormat:@"%s\n", l.c_str()];
-    NSString* docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString* p = [docs stringByAppendingPathComponent:@"tiffany_diag.txt"];
-    [s writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSLog(@"[TIFFANY] diag -> %@", p);
-}
-
-static void set_candidate(int i) {
-    if (g_cands.empty()) return;
-    if (i < 0) i = 0;
-    if (i >= (int)g_cands.size()) i = 0;
-    g_candIdx = i;
-    g_heroCls = g_cands[i];
-    g_heroType = type_of(g_heroCls);
-    resolve_fields();
-    g_lastPos.clear();
-    g_moveAccum.clear();
-    g_moveCount = 0;
-    g_candSince = CFAbsoluteTimeGetCurrent();
-    NSLog(@"[TIFFANY] candidate %d/%zu %s hp=%zu name=%zu",
-          i + 1, g_cands.size(), cname(g_heroCls).c_str(), O_hp, O_name);
-}
-
-static void il2_init(void) {
-    g_diag.clear();
-    dlog("esp:%d aim:%d drone:%d zoom:%.1f",
-         pref("TIFFANY_esp_enable", false) ? 1 : 0,
-         pref("TIFFANY_aim_enable", false) ? 1 : 0,
-         pref("TIFFANY_drone_enable", false) ? 1 : 0,
-         preff("TIFFANY_drone_zoom", 1.6f));
-
-    if (!g_domain && !il2_load()) { g_stage = "no il2cpp symbols"; dlog("il2cpp: MISSING"); return; }
-    dlog("il2cpp: ok");
-
-    size_t n = 0;
-    const void** asms = P_asm(g_domain, &n);
-    g_imgCount = (int)n;
-    dlog("images: %zu", n);
-
-    g_core = nullptr;
-    for (size_t i = 0; i < n; ++i) {
-        IL2Image* im = P_img(asms[i]);
-        if (!im) continue;
-        const char* nm = P_imgname(im);
-        if (nm && strstr(nm, "UnityEngine.CoreModule")) { g_core = im; break; }
-    }
-    if (!g_core) { g_stage = "no CoreModule"; dlog("core: MISSING"); return; }
-    dlog("core: ok");
-
-    K_obj  = P_cls(g_core, "UnityEngine", "Object");
-    K_comp = P_cls(g_core, "UnityEngine", "Component");
-    K_tr   = P_cls(g_core, "UnityEngine", "Transform");
-    K_cam  = P_cls(g_core, "UnityEngine", "Camera");
-    K_res  = P_cls(g_core, "UnityEngine", "Resources");
-    K_skinned = P_cls(g_core, "UnityEngine", "SkinnedMeshRenderer");
-    K_anim    = P_cls(g_core, "UnityEngine", "Animator");
-    dlog("cls: obj=%d comp=%d tr=%d cam=%d res=%d sk=%d an=%d", K_obj ? 1 : 0, K_comp ? 1 : 0,
-         K_tr ? 1 : 0, K_cam ? 1 : 0, K_res ? 1 : 0, K_skinned ? 1 : 0, K_anim ? 1 : 0);
-    if (!K_obj || !K_cam) { g_stage = "no Object/Camera"; return; }
-
-    M_getTr     = K_comp ? P_meth(K_comp, "get_transform", 0) : nullptr;
-    M_getPos    = K_tr ? P_meth(K_tr, "get_position", 0) : nullptr;
-    M_setRot    = K_tr ? P_meth(K_tr, "set_rotation", 1) : nullptr;
-    M_getRot    = K_tr ? P_meth(K_tr, "get_rotation", 0) : nullptr;
-    M_trKids    = K_tr ? P_meth(K_tr, "get_childCount", 0) : nullptr;
-    M_trChild   = K_tr ? P_meth(K_tr, "GetChild", 1) : nullptr;
-    M_trParent  = K_tr ? P_meth(K_tr, "get_parent", 0) : nullptr;
-    M_camMain   = P_meth(K_cam, "get_main", 0);
-    M_camAll    = P_meth(K_cam, "get_allCameras", 0);
-    M_camGetFov = P_meth(K_cam, "get_fieldOfView", 0);
-    M_camSetFov = P_meth(K_cam, "set_fieldOfView", 1);
-    M_camW2VP   = P_meth(K_cam, "WorldToViewportPoint", 1);
-    M_find      = P_meth(K_obj, "FindObjectsOfType", 1);
-    M_findBy    = P_meth(K_obj, "FindObjectsByType", 2);
-    M_resFind   = K_res ? P_meth(K_res, "FindObjectsOfTypeAll", 1) : nullptr;
-    dlog("meth: tr=%d pos=%d rot=%d find=%d findBy=%d cam=%d w2vp=%d resFind=%d",
-         M_getTr ? 1 : 0, M_getPos ? 1 : 0, M_getRot ? 1 : 0,
-         M_find ? 1 : 0, M_findBy ? 1 : 0, M_camMain ? 1 : 0, M_camW2VP ? 1 : 0, M_resFind ? 1 : 0);
-
-    IL2Obj* cam = M_camMain ? il2_call(M_camMain, nullptr, nullptr) : nullptr;
-    int all = 0;
-    if (M_camAll) all = il2_len((IL2Array*)il2_call(M_camAll, nullptr, nullptr));
-    dlog("cam: main=%d all=%d", cam ? 1 : 0, all);
-    if (cam) {
-        IL2Obj* ctr = M_getTr ? il2_call(M_getTr, cam, nullptr) : nullptr;
-        if (ctr && M_getPos) {
-            GVec3 cp = { 0, 0, 0 };
-            g_rd((uintptr_t)il2_call(M_getPos, ctr, nullptr) + 0x10, &cp, sizeof(cp));
-            float fov = 0;
-            if (M_camGetFov) g_rd((uintptr_t)il2_call(M_camGetFov, cam, nullptr) + 0x10, &fov, sizeof(fov));
-            if (g_nativeFov <= 0 && fov > 1) g_nativeFov = fov;
-            dlog("campos: %.0f,%.0f,%.0f fov:%.0f", cp.x, cp.y, cp.z, fov);
-        }
-    }
-
-    g_objType = type_of(K_obj);
-    if (!g_objType) dlog("type(obj): NULL");
-    g_inited = true;
-    g_state = 1;
-    g_stage = "engine ready";
-    dlog("engine: ready");
-}
-
-// build hero-candidate list from the current scene (only meaningful once the battle scene is loaded)
-static void discover(void) {
-    if (!g_inited) return;
-    int cnt = 0;
-    IL2Obj* arr = find_all(g_objType, &cnt);
-    g_totalObjs = cnt;
-    dlog("objects: %d enum:%d", cnt, g_enumMode);
-    g_scans++;
-    // intro/loading screen has only a handful of objects; wait for the battle scene (120+)
-    if (cnt < 120 && g_scans < 15) {
-        char b[64]; snprintf(b, sizeof(b), "loading %d", cnt); g_stage = b;
-        return;
-    }
-    if (!arr || cnt <= 0) { g_stage = "FindObjectsOfType=0"; write_diag(); return; }
-
-    std::map<IL2Class*, int> hist;
-    int scan = cnt > 60000 ? 60000 : cnt;
-    for (int i = 0; i < scan; ++i) {
-        IL2Obj* o = il2_at((IL2Array*)arr, i);
-        if (!o) continue;
-        IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
-        if (k) hist[k]++;
-    }
-
-    struct Cand { int score; int dist; int count; IL2Class* k; };
-    std::vector<Cand> cs;       // clean game classes
-    std::vector<Cand> csLoose;  // fallback: only Unity internals removed
-
-    // UNIT CLASSES BY FIELD: any class that has an hp field is a unit type. MLBB gives some
-    // heroes their own class, so counting objects per class name is not enough.
-    {
-        g_unitClasses.clear();
-        std::vector<std::pair<int, IL2Class*> > u;
-        for (auto& e : hist) {
-            IL2Class* k = e.first;
-            if (e.second < 1 || e.second > 40) continue;
-            std::string nm = cname(k);
-            if (engine_base(nm) || junk_name(nm)) continue;
-            if (K_comp && !is_component(k)) continue;
-            if (g_hpOff.find(k) == g_hpOff.end()) g_hpOff[k] = unit_field_off(k);
-            if (!g_hpOff[k]) continue;
-            u.push_back(std::make_pair(e.second, k));
-        }
-        std::stable_sort(u.begin(), u.end(), [](const std::pair<int, IL2Class*>& a, const std::pair<int, IL2Class*>& b) {
-            return a.first > b.first;
-        });
-        for (size_t i = 0; i < u.size() && i < 6; ++i) g_unitClasses.push_back(u[i].second);
-        dlog("unit classes: %zu", g_unitClasses.size());
-    }
-
-    // VIEW classes: the models that put a hero on screen (skinned mesh / animator / *View)
-    {
-        g_rendCls.clear();
-        for (auto& e : hist) {
-            std::string nm = lower(cname(e.first));
-            bool hit = nm.find("skinned") != std::string::npos ||
-                       nm.find("skinmesh") != std::string::npos ||
-                       nm.find("animator") != std::string::npos ||
-                       nm.find("unitview") != std::string::npos ||
-                       nm.find("heroview") != std::string::npos ||
-                       nm.find("roleview") != std::string::npos ||
-                       nm.find("actorview") != std::string::npos ||
-                       nm.find("charaview") != std::string::npos;
-            if (!hit) continue;
-            if (e.second < 1 || e.second > 80) continue;
-            g_rendCls.push_back(e.first);
-            if (g_rendCls.size() >= 6) break;
-        }
-        dlog("view classes: %zu", g_rendCls.size());
-    }
-    for (auto& e : hist) {
-        std::string nm = cname(e.first);
-        int r0 = name_rank(nm);
-        int maxc = (r0 >= 70) ? 400 : 120;   // hero-ish classes can have many instances
-        if (e.second < 1 || e.second > maxc) continue;
-        if (engine_base(nm)) continue;
-
-        int sc = 0;
-        int r = r0;
-        if (r > 0) sc = r;
-        else if (ci(nm, "character")) sc = 70;
-        else if (ci(nm, "battle")) sc = 40;
-
-        IL2Class* k = e.first;
-        int fsc = 0;
-        if (P_field) {
-            if (P_field(k, "hp") || P_field(k, "Hp") || P_field(k, "HP") ||
-                P_field(k, "health") || P_field(k, "HpValue") || P_field(k, "curHp")) fsc += 40;
-            if (P_field(k, "name") || P_field(k, "playerName") ||
-                P_field(k, "heroName") || P_field(k, "nickName")) fsc += 40;
-            if (P_field(k, "team") || P_field(k, "camp") || P_field(k, "side") ||
-                P_field(k, "teamId")) fsc += 20;
-        }
-
-        int dist = e.second > 10 ? e.second - 10 : 10 - e.second;
-        Cand cd{ sc + fsc, dist, e.second, k };
-        bool comp = !K_comp || is_component(k);   // must have a Transform to be drawable
-        if (junk_name(nm) || !comp) csLoose.push_back(cd);
-        else cs.push_back(cd);
-    }
-    if (cs.size() < 2) cs.insert(cs.end(), csLoose.begin(), csLoose.end());
-    std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
-        if (a.score != b.score) return a.score > b.score;
-        if (a.dist != b.dist) return a.dist < b.dist;
-        return a.count > b.count;
-    });
-
-    g_cands.clear();
-    g_candCount.clear();
-    for (size_t i = 0; i < cs.size() && i < 60; ++i) {
-        g_cands.push_back(cs[i].k);
-        g_candCount.push_back(cs[i].count);
-    }
-    dlog("cands: %zu", g_cands.size());
-    for (size_t i = 0; i < g_cands.size(); ++i)
-        dlog(" #%zu n=%d %s", i, g_candCount[i], cname(g_cands[i]).c_str());
-
-    // named-class pass: if a class name really looks like a hero/actor/unit, put it first
-    refresh_named();
-    if (g_namedPick >= 0 && g_namedPick < (int)g_namedCls.size()) {
-        IL2Class* pk = g_namedCls[g_namedPick];
-        int pcnt = g_namedCount[g_namedPick];
-        if (pcnt > 0) {
-            for (size_t i = 0; i < g_cands.size(); ++i)
-                if (g_cands[i] == pk) { g_cands.erase(g_cands.begin() + i); g_candCount.erase(g_candCount.begin() + i); break; }
-            g_cands.insert(g_cands.begin(), pk);
-            g_candCount.insert(g_candCount.begin(), pcnt);
-            g_confident = g_namedPickRank >= 70;
-            dlog("PICK: %s n=%d", g_namedName[g_namedPick].c_str(), pcnt);
-        }
-    }
-
-    if (g_cands.empty()) {
-        if (g_scans < 25) { g_stage = "scanning"; return; }
-        g_stage = "no hero class"; dlog("RESULT: no class"); write_diag(); return;
-    }
-
-    set_candidate(0);
-
-    g_cands_ready = true;
-    g_state = 2;
-    g_stage = "READY";
-    dlog("RESULT: ready (%s) hp=%zu max=%zu name=%zu",
-         cname(g_heroCls).c_str(), O_hp, O_maxhp, O_name);
-    write_diag();
-}
-
-// ---------------- frame ----------------
-static GVec3 bx_vec(IL2Obj* o) {
-    GVec3 v{};
-    if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
-    return v;
-}
-static GQuat bx_quat(IL2Obj* o) {
-    GQuat q{ 0, 0, 0, 1 };
-    if (o) g_rd((uintptr_t)o + 0x10, &q, sizeof(q));
-    return q;
-}
-static float bx_f(IL2Obj* o, float d) {
-    float v = d;
-    if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
-    return v;
-}
-static int bx_i32(IL2Obj* o, int d) {
-    int v = d;
-    if (o) g_rd((uintptr_t)o + 0x10, &v, sizeof(v));
-    return v;
-}
-static std::string rd_name(uintptr_t str) {
-    if (!str) return "";
-    int len = g_get<int32_t>(str + 0x10);
-    if (len <= 0 || len > 64) return "";
-    std::string s((size_t)len, '?');
-    for (int i = 0; i < len; ++i) {
-        uint16_t c = g_get<uint16_t>(str + 0x14 + (uintptr_t)i * 2);
-        if (c >= 32 && c < 127) s[i] = (char)c;
-    }
-    return s;
-}
-
-struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hnx, hny, fnx, fny; };
-static std::vector<GHero> g_heroes;
-static GVec3 g_campos;
-static GQuat g_camrot;
-static float g_camfov = 90;
-static bool g_camok = false;
-static bool g_cmUnits = true;
-static int g_objcount = 0, g_visCount = 0, g_validCount = 0, g_infrontCount = 0;
-static int g_childUnits = 0;      // units found through the transform hierarchy (enemies included)
-static int g_strat = 0;           // which strategy is working (sticky = no jumping boxes)
-static double g_stratT = 0;
-static int g_scrW = 0, g_scrH = 0;
-static CGFloat g_scale = 2;
-
-// manual fallback (pixels, top-left origin)
-static bool w2s(const GVec3& p, int w, int h, float& ox, float& oy) {
-    if (!g_camok) return false;
-    GQuat inv{ -g_camrot.x, -g_camrot.y, -g_camrot.z, g_camrot.w };
-    GVec3 d{ p.x - g_campos.x, p.y - g_campos.y, p.z - g_campos.z };
-    float tx = 2 * (inv.y * d.z - inv.z * d.y);
-    float ty = 2 * (inv.z * d.x - inv.x * d.z);
-    float tz = 2 * (inv.x * d.y - inv.y * d.x);
-    float rx = d.x + inv.w * tx + (inv.y * tz - inv.z * ty);
-    float ry = d.y + inv.w * ty + (inv.z * tx - inv.x * tz);
-    float rz = d.z + inv.w * tz + (inv.x * ty - inv.y * tx);
-    if (rz < 1.f) return false;
-    float th = tanf(g_camfov * 3.14159265f / 180.f * 0.5f);
-    float asp = (float)w / (float)h;
-    ox = (rx / (rz * th * asp) * 0.5f + 0.5f) * w;
-    oy = (0.5f - ry / (rz * th) * 0.5f) * h;
-    return true;
-}
-
-// primary projection: game's own WorldToViewportPoint -> normalized 0..1, top-left origin
-static bool project_pt(IL2Obj* cam, const GVec3& p, float& nx, float& ny, int sw, int sh) {
-    if (M_camW2VP && cam) {
-        GVec3 arg = p;
-        void* a[1] = { &arg };
-        IL2Obj* r = il2_call(M_camW2VP, cam, a);
-        if (r) {
-            GVec3 v{ 0, 0, 0 };
-            g_rd((uintptr_t)r + 0x10, &v, sizeof(v));
-            if (v.z > 0.05f) { nx = v.x; ny = 1.f - v.y; return true; }
-            return false;
-        }
-    }
-    float ox, oy;
-    if (w2s(p, sw, sh, ox, oy)) { nx = ox / (float)sw; ny = oy / (float)sh; return true; }
-    return false;
-}
-
-// ESP: enemy units from our own hero's transform chain. Nothing is kept between frames
-// (no cached pointers -> no crash), only cheap Transform calls, no scene scan.
-static int g_unitUp = -1;            // remembered parent level: a plain number, not a pointer
-static std::string g_unitDiag;       // live "which parent holds the units" info
-
-static int extra_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int sw, int sh) {
-    if (!cam || !selfTr || !M_trKids || !M_trChild || !M_trParent || !M_getPos) return 0;
-    GVec3 selfPos = bx_vec(il2_call(M_getPos, selfTr, nullptr));
-    if (selfPos.x == 0 && selfPos.y == 0 && selfPos.z == 0) { g_unitDiag = "self at 0"; return 0; }
-
-    // ancestors - used only inside this call, re-read every frame
-    IL2Obj* anc[12];
-    int acc = 0;
-    IL2Obj* cur = selfTr;
-    for (int i = 0; i < 12; ++i) {
-        IL2Obj* par = il2_call(M_trParent, cur, nullptr);
-        if (!par) break;
-        anc[acc++] = par;
-        cur = par;
-    }
-    if (acc == 0) { g_unitDiag = "no parents"; return 0; }
-
-    float heroH   = g_cmUnits ? 180.f : 1.8f;
-    float nearY   = g_cmUnits ? 3000.f : 30.f;
-    float selfTol = g_cmUnits ? 100.f : 1.f;
-    float spreadMin = g_cmUnits ? 150.f : 1.5f;
-    float farLim  = g_cmUnits ? 20000.f : 200.f;
-
-    // try the level that worked last time first (keeps the boxes stable)
-    int order[12], oc = 0;
-    if (g_unitUp >= 0 && g_unitUp < acc) order[oc++] = g_unitUp;
-    for (int i = 0; i < acc; ++i) if (i != g_unitUp) order[oc++] = i;
-
-    g_unitDiag.clear();
-
-    // pass 0: only containers where WE are one of the children (very safe)
-    // pass 1: fallback - any small container whose children are spread out like units
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int oi = 0; oi < oc; ++oi) {
-            int up = order[oi];
-            IL2Obj* root = anc[up];
-            int cc = bx_i32(il2_call(M_trKids, root, nullptr), 0);
-            int ccMax = (pass == 0) ? 80 : 40;
-            if (cc < 2 || cc > ccMax) {
-                if (pass == 0 && g_unitDiag.size() < 80) {
-                    char b[32]; snprintf(b, sizeof(b), "L%d:c%d ", up, cc); g_unitDiag += b;
-                }
-                continue;
-            }
-
-            int anchor = 0;
-            std::vector<GVec3> ps;
-            for (int i = 0; i < cc; ++i) {
-                int32_t idx = i;
-                void* a[1] = { &idx };
-                IL2Obj* ch = il2_call(M_trChild, root, a);
-                if (!ch) continue;
-                GVec3 p = bx_vec(il2_call(M_getPos, ch, nullptr));
-                if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-                float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-                float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (d < selfTol) { anchor++; continue; }        // this child is us
-                if (fabsf(dy) > nearY) continue;                 // far above / below our level
-                if (sqrtf(dx * dx + dz * dz) > farLim) continue; // other side of the map
-                bool dup = false;
-                for (size_t j = 0; j < ps.size(); ++j) {
-                    float ex = ps[j].x - p.x, ez = ps[j].z - p.z;
-                    if (sqrtf(ex * ex + ez * ez) < selfTol) { dup = true; break; }
-                }
-                if (!dup) ps.push_back(p);
-            }
-
-            if (pass == 0 && g_unitDiag.size() < 80) {
-                char b[40]; snprintf(b, sizeof(b), "L%d/c%d/a%d/u%zu ", up, cc, anchor, ps.size());
-                g_unitDiag += b;
-            }
-            if (pass == 0 && anchor < 1) continue;      // our hero is not a child here
-            if (ps.empty()) continue;
-
-            float sp = 0;
-            for (size_t i = 1; i < ps.size(); ++i) {
-                float dx = ps[i].x - ps[0].x, dz = ps[i].z - ps[0].z;
-                float d = sqrtf(dx * dx + dz * dz);
-                if (d > sp) sp = d;
-            }
-            if (pass == 0) {
-                if (ps.size() >= 2 && sp < spreadMin) continue;    // body parts / bones
-            } else {
-                if (ps.size() < 2 || sp < spreadMin) continue;
-            }
-
-            for (size_t i = 0; i < ps.size(); ++i) {
-                GHero g;
-                g.feet = ps[i];
-                g.head = GVec3{ ps[i].x, ps[i].y + heroH, ps[i].z };
-                g.hp = 100.f;
-                g.name.clear();
-                float dx = ps[i].x - g_campos.x, dy = ps[i].y - g_campos.y, dz = ps[i].z - g_campos.z;
-                g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
-                g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-                float fnx, fny, hnx, hny;
-                bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-                bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-                if (okf) g_infrontCount++;
-                if (okf && okh) {
-                    g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                    if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                        g.vis = true; g_visCount++;
-                    }
-                }
-                out.push_back(g);
-            }
-            g_unitUp = up;
-            char b[24]; snprintf(b, sizeof(b), "-> L%d OK", up);
-            g_unitDiag = b;
-            return (int)ps.size();
-        }
-    }
-    return 0;
-}
-
-// Strategy 2: the real hero list found by CLASS NAME. A class that contains our own hero
-// AND has several spread-out instances is the unit list (all heroes of both teams).
-static IL2Class* g_unitCls = nullptr;      // class pointers are permanent - safe to remember
-static double g_unitScanT = 0;
-
-static int named_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int sw, int sh) {
-    if (!cam || !M_getTr || !M_getPos) return 0;
-    if (!g_namedScanned) scan_named_classes();
-    if (g_namedCls.empty()) { g_unitDiag = "no hero names"; return 0; }
-
-    GVec3 selfPos{ 0, 0, 0 };
-    bool haveSelf = false;
-    if (selfTr) {
-        GVec3 p = bx_vec(il2_call(M_getPos, selfTr, nullptr));
-        if (!(p.x == 0 && p.y == 0 && p.z == 0)) { selfPos = p; haveSelf = true; }
-    }
-
-    double now = CFAbsoluteTimeGetCurrent();
-    float anchorLim = g_cmUnits ? 400.f : 4.f;
-    float spreadLim = g_cmUnits ? 500.f : 5.f;
-
-    if (!g_unitCls || now - g_unitScanT > 6.0) {
-        g_unitScanT = now;
-        g_unitDiag.clear();
-        IL2Class* best = nullptr;
-        int bestN = 0;
-        int maxi = (int)g_namedCls.size(); if (maxi > 12) maxi = 12;
-        for (int i = 0; i < maxi; ++i) {
-            int c2 = 0;
-            IL2Obj* a2 = find_all(type_of(g_namedCls[i]), &c2);
-            if (c2 < 2 || c2 > 24) continue;
-            std::vector<GVec3> vp;
-            bool anchor = false;
-            int lim2 = c2 > 24 ? 24 : c2;
-            for (int j = 0; j < lim2; ++j) {
-                IL2Obj* o = il2_at((IL2Array*)a2, j);
-                if (!o) continue;
-                IL2Obj* tr = il2_call(M_getTr, o, nullptr);
-                if (!tr) continue;
-                GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
-                if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-                vp.push_back(p);
-                if (haveSelf) {
-                    float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-                    if (sqrtf(dx * dx + dy * dy + dz * dz) < anchorLim) anchor = true;
-                }
-            }
-            if (g_unitDiag.size() < 70) {
-                char b[48];
-                snprintf(b, sizeof(b), "%s%d%s ", g_namedName[i].c_str(), c2, anchor ? "a" : "");
-                g_unitDiag += b;
-            }
-            if ((int)vp.size() < 2) continue;
-            float sp = 0;
-            for (size_t j = 1; j < vp.size(); ++j) {
-                float dx = vp[j].x - vp[0].x, dz = vp[j].z - vp[0].z;
-                float d = sqrtf(dx * dx + dz * dz);
-                if (d > sp) sp = d;
-            }
-            if (sp < spreadLim) continue;     // logic objects sitting at one point
-            if (!anchor) continue;            // our hero must be one of them
-            if (c2 > bestN) { bestN = c2; best = g_namedCls[i]; }
-        }
-        g_unitCls = best;
-    }
-    if (!g_unitCls) return 0;
-
-    int c2 = 0;
-    IL2Obj* a2 = find_all(type_of(g_unitCls), &c2);
-    if (c2 < 2) { g_unitCls = nullptr; return 0; }
-    float heroH = g_cmUnits ? 180.f : 1.8f;
-    int lim2 = c2 > 40 ? 40 : c2;
-    int added = 0;
-    for (int j = 0; j < lim2; ++j) {
-        IL2Obj* o = il2_at((IL2Array*)a2, j);
-        if (!o) continue;
-        IL2Obj* tr = il2_call(M_getTr, o, nullptr);
-        if (!tr) continue;
-        GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
-        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-        GHero g;
-        g.feet = p;
-        g.head = GVec3{ p.x, p.y + heroH, p.z };
-        g.hp = 100.f;
-        g.name.clear();
-        float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
-        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
-        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-        float fnx, fny, hnx, hny;
-        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-        if (okf) g_infrontCount++;
-        if (okf && okh) {
-            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                g.vis = true; g_visCount++;
-            }
-        }
-        out.push_back(g);
-        added++;
-    }
-    if (added > 0) {
-        char b[64];
-        snprintf(b, sizeof(b), "cls %s n=%d", cname(g_unitCls).c_str(), added);
-        g_unitDiag = b;
-    }
-    return added;
-}
-
-// Strategy 3: every object whose class has an hp field is a unit (heroes, mostly).
-// This works even when each hero has its own class (so no "n=10 class" exists).
-static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
-                       std::vector<GHero>& out, int sw, int sh) {
-    if (!cam || g_unitClasses.empty() || !M_getTr || !M_getPos) return 0;
-    float heroH = g_cmUnits ? 180.f : 1.8f;
-    float selfTol = g_cmUnits ? 120.f : 1.2f;
-    int added = 0;
-    std::vector<GVec3> seen;
-    for (size_t ci = 0; ci < g_unitClasses.size(); ++ci) {
-        IL2Class* k = g_unitClasses[ci];
-        uintptr_t off = g_hpOff.count(k) ? g_hpOff[k] : 0;
-        if (!off) continue;
-        int c2 = 0;
-        IL2Obj* a2 = find_all(type_of(k), &c2);
-        if (c2 <= 0) continue;
-        int lim = c2 > 30 ? 30 : c2;
-        for (int j = 0; j < lim; ++j) {
-            IL2Obj* o = il2_at((IL2Array*)a2, j);
-            if (!o) continue;
-            float hp = g_get<float>((uintptr_t)o + off);
-            if (!(hp > 0.f) || hp > 1.0e7f) continue;
-            IL2Obj* tr = il2_call(M_getTr, o, nullptr);
-            if (!tr) continue;
-            GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
-            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-            if (haveSelf) {
-                float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-                if (sqrtf(dx * dx + dy * dy + dz * dz) < selfTol) continue;   // us
-            }
-            bool dup = false;
-            for (size_t s = 0; s < seen.size(); ++s) {
-                float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
-                if (sqrtf(ex * ex + ez * ez) < selfTol) { dup = true; break; }
-            }
-            if (dup) continue;
-            seen.push_back(p);
-
-            GHero g;
-            g.feet = p;
-            g.head = GVec3{ p.x, p.y + heroH, p.z };
-            g.hp = hp;
-            g.name.clear();
-            float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
-            g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
-            g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-            float fnx, fny, hnx, hny;
-            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-            if (okf) g_infrontCount++;
-            if (okf && okh) {
-                g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                    g.vis = true; g_visCount++;
-                }
-            }
-            out.push_back(g);
-            added++;
-        }
-    }
-    if (added > 0) {
-        char b[48];
-        snprintf(b, sizeof(b), "F%zu u%d", g_unitClasses.size(), added);
-        g_unitDiag = b;
-    }
-    return added;
-}
-
-// Strategy 4: units MOVE. Scan every live object, and keep the ones that keep moving while
-// staying on our ground level - that is exactly what heroes do (UI/managers never move).
-// Fresh object list every frame (no cached object pointers) => safe.
-static std::map<void*, GVec3> g_unitPos;
-static std::map<void*, float> g_unitMoved;
-
-static int moving_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
-                        std::vector<GHero>& out, int sw, int sh) {
-    if (!cam || !M_getTr || !M_getPos) return 0;
-    int cnt = 0;
-    IL2Obj* arr = find_all(g_objType, &cnt);
-    if (cnt <= 0) return 0;
-
-    float heroH  = g_cmUnits ? 180.f : 1.8f;
-    float tolSelf = g_cmUnits ? 150.f : 1.5f;
-    float nearY   = g_cmUnits ? 300.f : 3.f;      // heroes stand on the ground
-    float maxXZ   = g_cmUnits ? 6000.f : 60.f;
-    float needMove = g_cmUnits ? 40.f : 0.4f;
-
-    static int cursor = 0;
-    int win = cnt > 2000 ? 1500 : cnt;             // rotate over big scenes (training)
-    int start = cnt > 2000 ? cursor : 0;
-
-    int added = 0;
-    std::vector<GVec3> seen;
-    for (int n = 0; n < win && added < 20; ++n) {
-        int i = cnt > 2000 ? (start + n) % cnt : n;
-        IL2Obj* o = il2_at((IL2Array*)arr, i);
-        if (!o) continue;
-        IL2Class* k = P_objcls ? P_objcls(o) : nullptr;
-        if (!k) continue;
-        std::string nm = cname(k);
-        if (engine_base(nm)) continue;
-        if (K_comp && !is_component(k)) continue;
-        IL2Obj* tr = il2_call(M_getTr, o, nullptr);
-        if (!tr) continue;
-        GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
-        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-
-        auto it = g_unitPos.find((void*)o);
-        if (it != g_unitPos.end()) {
-            float dx = p.x - it->second.x, dy = p.y - it->second.y, dz = p.z - it->second.z;
-            float d = sqrtf(dx * dx + dy * dy + dz * dz);
-            float tel = g_cmUnits ? 5000.f : 50.f;
-            if (d > 0.0001f && d < tel) g_unitMoved[(void*)o] += d;
-        }
-        g_unitPos[(void*)o] = p;
-
-        if (g_unitMoved[(void*)o] < needMove) continue;
-        if (haveSelf) {
-            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-            if (fabsf(dy) > nearY) continue;                    // projectiles / effects
-            if (sqrtf(dx * dx + dz * dz) > maxXZ) continue;     // far side of the map
-            if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
-        }
-        bool dup = false;
-        for (size_t s = 0; s < seen.size(); ++s) {
-            float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
-            if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
-        }
-        if (dup) continue;
-        seen.push_back(p);
-
-        GHero g;
-        g.feet = p;
-        g.head = GVec3{ p.x, p.y + heroH, p.z };
-        g.hp = 100.f;
-        g.name.clear();
-        float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
-        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
-        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-        float fnx, fny, hnx, hny;
-        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-        if (okf) g_infrontCount++;
-        if (okf && okh) {
-            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                g.vis = true; g_visCount++;
-            }
-        }
-        out.push_back(g);
-        added++;
-    }
-    if (cnt > 2000) cursor = (start + win) % cnt;
-    if (added > 0) {
-        char b[32];
-        snprintf(b, sizeof(b), "M%d/%d", added, cnt);
-        g_unitDiag = b;
-    }
-    return added;
-}
-
-// Strategy 6 (BEST): the class FAMILY of our own hero.
-// Every hero class in this game derives from the same base class. We group all live objects by
-// their ancestor at level L and keep the group that
-//    * has 2..30 objects
-//    * contains one object AT OUR OWN POSITION (anchor)  <- proves it is the unit/hero family
-//    * those objects are spread over the map
-// Only class pointers are remembered (they live as long as the app) - no object pointer is ever
-// cached, so the game cannot crash from this.
-static IL2Class* g_grpBase = nullptr;
-static int        g_grpLvl  = 0;
-static double     g_grpT    = 0;
-static std::map<IL2Class*, unsigned char> g_grpMemo;
-static std::string g_grpName = "-";
-
-static IL2Class* cls_up(IL2Class* k, int lvl) {
-    IL2Class* c = k;
-    for (int i = 0; i < lvl; ++i) {
-        if (!c || !P_parent) return nullptr;
-        c = P_parent(c);
-    }
-    return c;
-}
-
-static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
-                       std::vector<GHero>& out, int sw, int sh) {
-    if (!cam || !M_getTr || !M_getPos || !P_parent || !P_objcls || !g_objType) return 0;
-    int cnt = 0;
-    IL2Obj* arr = find_all(g_objType, &cnt);
-    if (cnt <= 0) return 0;
-
-    double now = CFAbsoluteTimeGetCurrent();
-    if (now - g_grpT > 20.0) {
-        g_grpT = now;
-        g_grpBase = nullptr; g_grpLvl = 0; g_grpName = "-";
-        g_grpMemo.clear();
-
-        // FIX (ESP): stride-sample the WHOLE object array. The old first-5000 slice
-        // could exclude our own hero entirely, so the anchor test failed every scan
-        // and group_units returned 0 forever while drone (no scan) kept working.
-        int scan = cnt > 8000 ? 8000 : cnt;
-        int stride = cnt > scan ? (cnt + scan - 1) / scan : 1;
-        std::vector<IL2Class*> kk;
-        std::vector<GVec3> pp;
-        kk.reserve(scan); pp.reserve(scan);
-        for (int i = 0; i < cnt; i += stride) {
-            IL2Obj* o = il2_at((IL2Array*)arr, i);
-            if (!o) continue;
-            IL2Class* k = P_objcls(o);
-            if (!k) continue;
-            if (K_comp && !is_component(k)) continue;   // ONLY components have a Transform
-            IL2Obj* tr = il2_call(M_getTr, o, nullptr);
-            if (!tr) continue;
-            GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
-            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-            kk.push_back(k); pp.push_back(p);
-        }
-
-        float anchorLim = g_cmUnits ? 400.f : 4.f;
-        float spreadLim = g_cmUnits ? 200.f : 2.f;
-        for (int lvl = 1; lvl <= 6 && !g_grpBase; ++lvl) {
-            std::map<IL2Class*, std::vector<int> > g;
-            for (size_t i = 0; i < kk.size(); ++i) {
-                IL2Class* b = cls_up(kk[i], lvl);
-                if (!b) continue;
-                g[b].push_back((int)i);
-            }
-            int bestN = 0; IL2Class* bestBase = nullptr;
-            for (auto& e : g) {
-                int sz = (int)e.second.size();
-                if (sz < 2 || sz > 30) continue;
-                bool anchor = false;
-                float spread = 0.f;
-                const GVec3& p0 = pp[e.second[0]];
-                for (size_t j = 0; j < e.second.size(); ++j) {
-                    const GVec3& p = pp[e.second[j]];
-                    if (haveSelf) {
-                        float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-                        if (sqrtf(dx * dx + dy * dy + dz * dz) < anchorLim) anchor = true;
-                    }
-                    float sx = p.x - p0.x, szd = p.z - p0.z;
-                    float d = sqrtf(sx * sx + szd * szd);
-                    if (d > spread) spread = d;
-                }
-                if (!anchor) continue;
-                if (spread < spreadLim) continue;
-                if (sz > bestN) { bestN = sz; bestBase = e.first; }
-            }
-            if (bestBase) {
-                g_grpBase = bestBase; g_grpLvl = lvl;
-                g_grpName = cname(bestBase);
-            }
-        }
-        g_grpMemo.clear();
-    }
-
-    if (!g_grpBase || g_grpLvl <= 0) return 0;
-
-    float heroH   = g_cmUnits ? 180.f : 1.8f;
-    float tolSelf = g_cmUnits ? 150.f : 1.5f;
-    float maxD    = g_cmUnits ? 15000.f : 150.f;
-    int added = 0;
-    std::vector<GVec3> seen;
-    for (int i = 0; i < cnt && added < 30; ++i) {
-        IL2Obj* o = il2_at((IL2Array*)arr, i);
-        if (!o) continue;
-        IL2Class* k = P_objcls(o);
-        if (!k) continue;
-        int mem;
-        auto it = g_grpMemo.find(k);
-        if (it == g_grpMemo.end()) {
-            mem = (cls_up(k, g_grpLvl) == g_grpBase) ? 1 : 0;
-            if (mem && K_comp && !is_component(k)) mem = 0;   // no Transform => would crash
-            g_grpMemo[k] = (unsigned char)mem;
-        } else mem = it->second;
-        if (!mem) continue;
-        IL2Obj* tr = il2_call(M_getTr, o, nullptr);
-        if (!tr) continue;
-        GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
-        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-        if (fabsf(p.x) > 1.0e6f || fabsf(p.y) > 1.0e6f || fabsf(p.z) > 1.0e6f) continue;
-        bool dup = false;
-        for (size_t s = 0; s < seen.size(); ++s) {
-            float ex2 = seen[s].x - p.x, ez2 = seen[s].z - p.z;
-            if (sqrtf(ex2 * ex2 + ez2 * ez2) < tolSelf) { dup = true; break; }
-        }
-        if (dup) continue;
-        if (haveSelf) {
-            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-            float d = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (d < tolSelf) continue;                 // that is us
-            if (d > maxD) continue;                    // other side of the map
-        }
-        seen.push_back(p);
-
-        GHero g;
-        g.feet = p;
-        g.head = GVec3{ p.x, p.y + heroH, p.z };
-        g.hp = 100.f;
-        g.name.clear();
-        float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
-        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
-        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-        float fnx, fny, hnx, hny;
-        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-        if (okf) g_infrontCount++;
-        if (okf && okh) {
-            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                g.vis = true; g_visCount++;
-            }
-        }
-        out.push_back(g);
-        added++;
-    }
-    if (added > 0) {
-        char b[80];
-        snprintf(b, sizeof(b), "G%d L%d %s", added, g_grpLvl, g_grpName.c_str());
-        g_unitDiag = b;
-    }
-    return added;
-}
-
-// Strategy 5b: hero MODELS found by class name (skinned / animator / *View classes).
-static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
-                      std::vector<GHero>& out, int sw, int sh) {
-    if (!cam || g_rendCls.empty() || !M_getTr || !M_getPos) return 0;
-    float heroH   = g_cmUnits ? 180.f : 1.8f;
-    float tolSelf = g_cmUnits ? 150.f : 1.5f;
-    float nearY   = g_cmUnits ? 800.f : 8.f;
-    float maxXZ   = g_cmUnits ? 8000.f : 80.f;
-    int added = 0;
-    std::vector<GVec3> seen;
-    for (size_t ci = 0; ci < g_rendCls.size(); ++ci) {
-        if (K_comp && !is_component(g_rendCls[ci])) continue;   // no Transform => would crash
-        int c = 0;
-        IL2Obj* a = find_all(type_of(g_rendCls[ci]), &c);
-        if (c <= 0) continue;
-        if (c > 60) c = 60;
-        for (int i = 0; i < c && added < 20; ++i) {
-            IL2Obj* o = il2_at((IL2Array*)a, i);
-            if (!o) continue;
-            IL2Obj* tr = il2_call(M_getTr, o, nullptr);
-            if (!tr) continue;
-            GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
-            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-            if (haveSelf) {
-                float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-                if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;      // us
-                if (fabsf(dy) > nearY) continue;
-                if (sqrtf(dx * dx + dz * dz) > maxXZ) continue;
-            }
-            bool dup = false;
-            for (size_t s = 0; s < seen.size(); ++s) {
-                float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
-                if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
-            }
-            if (dup) continue;
-            seen.push_back(p);
-
-            GHero g;
-            g.feet = p;
-            g.head = GVec3{ p.x, p.y + heroH, p.z };
-            g.hp = 100.f;
-            g.name.clear();
-            float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
-            g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
-            g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-            float fnx, fny, hnx, hny;
-            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-            if (okf) g_infrontCount++;
-            if (okf && okh) {
-                g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                    g.vis = true; g_visCount++;
-                }
-            }
-            out.push_back(g);
-            added++;
-        }
-    }
-    if (added > 0) {
-        char b[40]; snprintf(b, sizeof(b), "V%zu u%d", g_rendCls.size(), added);
-        g_unitDiag = b;
-    }
-    return added;
-}
-
-// Strategy 5: RENDERERS. An enemy hero cannot be drawn on screen without a skinned mesh,
-// so every hero model in the scene is found through SkinnedMeshRenderer instances.
-static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
-                          std::vector<GHero>& out, int sw, int sh) {
-    if (!cam || !M_getTr || !M_getPos) return 0;
-    IL2Class* k = K_skinned;
-    if (!k) return 0;
-    int c = 0;
-    IL2Obj* a = find_all(type_of(k), &c);
-    if (c <= 0) return 0;
-    // FIX (ESP): each hero has MANY skinned parts (body/hair/weapon/cape...).
-    // The old cap of 60 enumerated only the first few heroes in scene order --
-    // enemies past 60 simply never existed. 400 raw parts dedup (below) to the
-    // ~10 real heroes of both teams, including the ones we want boxes on.
-    if (c > 400) c = 400;
-
-    float heroH  = g_cmUnits ? 180.f : 1.8f;
-    float tolSelf = g_cmUnits ? 150.f : 1.5f;
-    float nearY   = g_cmUnits ? 600.f : 6.f;
-    int added = 0;
-    std::vector<GVec3> seen;
-    for (int i = 0; i < c; ++i) {
-        IL2Obj* o = il2_at((IL2Array*)a, i);
-        if (!o) continue;
-        IL2Obj* tr = il2_call(M_getTr, o, nullptr);
-        if (!tr) continue;
-        GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
-        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-        if (haveSelf) {
-            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-            if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
-            if (fabsf(dy) > nearY) continue;                              // sky / background props
-        }
-        bool dup = false;
-        for (size_t s = 0; s < seen.size(); ++s) {
-            float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
-            if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
-        }
-        if (dup) continue;
-        seen.push_back(p);
-
-        GHero g;
-        g.feet = p;
-        g.head = GVec3{ p.x, p.y + heroH, p.z };
-        g.hp = 100.f;
-        g.name.clear();
-        float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
-        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
-        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-        float fnx, fny, hnx, hny;
-        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-        if (okf) g_infrontCount++;
-        if (okf && okh) {
-            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                g.vis = true; g_visCount++;
-            }
-        }
-        out.push_back(g);
-        added++;
-    }
-    if (added > 0) {
-        char b[32]; snprintf(b, sizeof(b), "R%d/%d", added, c);
-        g_unitDiag = b;
-    }
-    return added;
-}
-
-static bool look_quat(const GVec3& from, const GVec3& to, GQuat& o) {
-    float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
-    float L = sqrtf(dx * dx + dy * dy + dz * dz);
-    if (L < 1e-4f) return false;
-    float fx = dx / L, fy = dy / L, fz = dz / L;
-    float rx = fz, rz = -fx, rl = sqrtf(rx * rx + rz * rz);
-    if (rl < 1e-4f) { rx = 1; rz = 0; rl = 1; }
-    rx /= rl; rz /= rl;
-    float ry = 0;
-    float ux = fy * rz - fz * ry, uy = fz * rx - fx * rz, uz = fx * ry - fy * rx;
-    float m00 = rx, m01 = ux, m02 = fx;
-    float m10 = ry, m11 = uy, m12 = fy;
-    float m20 = rz, m21 = uz, m22 = fz;
-    float tr = m00 + m11 + m22;
-    if (tr > 0) { float s = sqrtf(tr + 1.f) * 2.f; o.w = .25f * s; o.x = (m21 - m12) / s; o.y = (m02 - m20) / s; o.z = (m10 - m01) / s; }
-    else if (m00 > m11 && m00 > m22) { float s = sqrtf(1.f + m00 - m11 - m22) * 2.f; o.w = (m21 - m12) / s; o.x = .25f * s; o.y = (m01 + m10) / s; o.z = (m02 + m20) / s; }
-    else if (m11 > m22) { float s = sqrtf(1.f + m11 - m00 - m22) * 2.f; o.w = (m02 - m20) / s; o.x = (m01 + m10) / s; o.y = .25f * s; o.z = (m12 + m21) / s; }
-    else { float s = sqrtf(1.f + m22 - m00 - m11) * 2.f; o.w = (m10 - m01) / s; o.x = (m02 + m20) / s; o.y = (m12 + m21) / s; o.z = .25f * s; }
-    return true;
-}
-
-static void gm_frame(void) {
-    bool espOn   = pref("TIFFANY_esp_enable", false);
-    bool aimOn   = pref("TIFFANY_aim_enable", false);
-    bool droneOn = pref("TIFFANY_drone_enable", false);
-    float zoom   = preff("TIFFANY_drone_zoom", 1.6f);
-    float aimFov = preff("TIFFANY_aim_fov", 120.f);
-
-    int sw = g_scrW, sh = g_scrH;
-    if (sw <= 0 || sh <= 0) {
-        CGRect nb = [UIScreen mainScreen].nativeBounds;
-        sw = (int)nb.size.width; sh = (int)nb.size.height;
-        if (sw <= 0 || sh <= 0) { sw = 1170; sh = 2532; }
-    }
-
-    IL2Obj* cam = M_camMain ? il2_call(M_camMain, nullptr, nullptr) : nullptr;
-    if (!cam && M_camAll) {
-        IL2Array* a = (IL2Array*)il2_call(M_camAll, nullptr, nullptr);
-        if (il2_len(a) > 0) cam = il2_at(a, 0);
-    }
-    IL2Obj* ctr = (cam && M_getTr) ? il2_call(M_getTr, cam, nullptr) : nullptr;
-    if (ctr) {
-        g_campos = bx_vec(M_getPos ? il2_call(M_getPos, ctr, nullptr) : nullptr);
-        g_camrot = bx_quat(M_getRot ? il2_call(M_getRot, ctr, nullptr) : nullptr);
-        float cur = bx_f(M_camGetFov ? il2_call(M_camGetFov, cam, nullptr) : nullptr, 90.f);
-
-        if (droneOn) {
-            if (!g_prevDrone || g_nativeFov <= 0) g_nativeFov = cur;
-            else if (g_lastApplied > 0 && fabsf(cur - g_lastApplied) > 1.0f) g_nativeFov = cur;
-            float factor = zoom / 1.6f;
-            if (factor < 0.35f) factor = 0.35f;
-            if (factor > 2.5f) factor = 2.5f;
-            float f = g_nativeFov * factor;
-            if (f < 20) f = 20;
-            if (f > 140) f = 140;
-            if (M_camSetFov) { void* a[1] = { &f }; il2_call(M_camSetFov, cam, a); }
-            g_camfov = f;
-            g_lastApplied = f;
-        } else {
-            if (g_prevDrone && g_nativeFov > 0) {
-                float f = g_nativeFov;
-                if (fabsf(cur - f) > 0.5f && M_camSetFov) {
-                    void* a[1] = { &f };
-                    il2_call(M_camSetFov, cam, a);
-                }
-                g_camfov = f;
-            } else {
-                g_camfov = cur;
-                g_nativeFov = cur;
-            }
-            g_lastApplied = 0;
-        }
-        g_prevDrone = droneOn;
-        g_camok = true;
-    } else {
-        g_camok = false;
-    }
-
-    // unit auto-detect: bird-view camera sits high in cm-space (>50) vs metres (~15-25)
-    g_cmUnits = fabsf(g_campos.y) > 50.f;
-
-    std::vector<GHero> out;
-    IL2Obj* selfTr = nullptr;
-    float selfBest = 1e9f;
-    int n = 0;
-    IL2Obj* arr = find_all(g_heroType, &n);
-    g_objcount = n;
-    if (n > 128) n = 128;
-    g_validCount = 0; g_infrontCount = 0; g_visCount = 0; g_moveCount = 0;
-    float heroH = g_cmUnits ? 180.f : 1.8f;
-    bool compOk = is_component(g_heroCls);
-
-    for (int i = 0; i < n; ++i) {
-        IL2Obj* h = il2_at((IL2Array*)arr, i);
-        if (!h) continue;
-        IL2Obj* tr = (compOk && M_getTr) ? il2_call(M_getTr, h, nullptr) : nullptr;
-        if (!tr) continue;
-        GVec3 f = bx_vec(M_getPos ? il2_call(M_getPos, tr, nullptr) : nullptr);
-        if (f.x == 0 && f.y == 0 && f.z == 0) continue;
-        g_validCount++;
-
-        // track world movement: real units (heroes/minions) move, static props don't
-        {
-            auto it = g_lastPos.find(h);
-            float mv = 0.f;
-            if (it != g_lastPos.end()) {
-                GVec3 p = it->second;
-                float mdx = f.x - p.x, mdy = f.y - p.y, mdz = f.z - p.z;
-                mv = sqrtf(mdx * mdx + mdy * mdy + mdz * mdz);
-            }
-            g_lastPos[h] = f;
-            float tel = g_cmUnits ? 5000.f : 50.f;   // ignore teleport / respawn jumps
-            if (mv > 0.0001f && mv < tel) g_moveAccum[h] += mv;
-            if (g_moveAccum[h] > (g_cmUnits ? 30.f : 0.3f)) g_moveCount++;
-        }
-
-        GHero g;
-        g.feet = f;
-        g.head = GVec3{ f.x, f.y + heroH, f.z };
-        g.hp = O_hp ? g_get<float>((uintptr_t)h + O_hp) : 100.f;
-        if (O_name) g.name = rd_name(g_get<uintptr_t>((uintptr_t)h + O_name));
-        float dx = f.x - g_campos.x, dy = f.y - g_campos.y, dz = f.z - g_campos.z;
-        float raw = sqrtf(dx * dx + dy * dy + dz * dz);
-        g.dist = raw / (g_cmUnits ? 100.f : 1.f);
-        if (g.dist < selfBest) { selfBest = g.dist; selfTr = tr; }   // nearest = our own hero
-        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-
-        if (espOn && g_camok) {
-            float hnx, hny, fnx, fny;
-            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-            if (okf) g_infrontCount++;
-            if (okh && okf) {
-                g.hnx = hnx; g.hny = hny; g.fnx = fnx; g.fny = fny;
-                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                    g.vis = true; g_visCount++;
-                }
-            }
-        }
-        out.push_back(g);
-    }
-
-    if (g_moveCount > 0) g_lastMoveTime = CFAbsoluteTimeGetCurrent();
-
-    // ENEMIES: units found from our own hero's transform hierarchy. Added on top of the class
-    // list, so the old (working) magnet behaviour stays exactly the same.
-    g_childUnits = 0;
-    if (espOn && g_camok) {
-        GVec3 sp{ 0, 0, 0 };
-        bool haveSp = false;
-        if (selfTr) {
-            sp = bx_vec(il2_call(M_getPos, selfTr, nullptr));
-            haveSp = !(sp.x == 0 && sp.y == 0 && sp.z == 0);
-        }
-        int ex = 0;
-        int nR = 0, nG = 0;
-        // FIX (ESP): chain EVERY strategy, stop at the first that finds units.
-        // The old code ran only group_units (+ renderer when group failed).
-        // extra/named/field/moving/view were defined but never called, so if
-        // the class-family test failed, ESP silently drew nothing forever.
-        // Cheap-to-expensive order; each is internally capped and early-outs.
-        if (haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh);
-        if (nG == 0) nR = field_units(cam, sp, haveSp, out, sw, sh);          // hp-field classes, skips self itself
-        if (nG == 0 && nR == 0) nR = named_units(cam, selfTr, out, sw, sh);   // hero-named class family
-        if (nG == 0 && nR == 0) nR = view_units(cam, sp, haveSp, out, sw, sh); // *View / animator models
-        // Renderer pass deliberately takes haveSelf=false: selfTr here is merely
-        // "nearest candidate object to the camera", which in bird-view drags the
-        // |dy|<nearY filter around a wrong point and deletes real enemies.
-        // Self is removed once, centrally, below -- after units are collected.
-        if (nG == 0 && nR == 0) nR = renderer_units(cam, sp, false, out, sw, sh);
-        if (nG == 0 && nR == 0) nR = moving_units(cam, sp, haveSp, out, sw, sh);
-        ex = nG + nR;
-
-        // merge the duplicates (the same unit found by several strategies)
-        if (ex > 0) {
-            std::vector<GHero> merged;
-            float mtol = g_cmUnits ? 120.f : 1.2f;
-            for (auto& hh : out) {
-                bool dup = false;
-                for (size_t m = 0; m < merged.size(); ++m) {
-                    float dx = merged[m].feet.x - hh.feet.x, dz = merged[m].feet.z - hh.feet.z;
-                    if (sqrtf(dx * dx + dz * dz) < mtol) { dup = true; break; }
-                }
-                if (!dup) merged.push_back(hh);
-                if (merged.size() >= 60) break;
-            }
-            out.swap(merged);
-            ex = (int)out.size();
-            if (nG > 0) {
-                char b[80];
-                snprintf(b, sizeof(b), "G%d L%d %s", nG, g_grpLvl, g_grpName.c_str());
-                g_unitDiag = b;
-            } else {
-                char b[64];
-                snprintf(b, sizeof(b), "R%d (G0)", nR);
-                g_unitDiag = b;
-            }
-        }
-        if (ex > 0) g_stratT = CFAbsoluteTimeGetCurrent();
-        else if (CFAbsoluteTimeGetCurrent() - g_stratT > 3.0) g_strat = 0;
-        if (true) {
-            g_childUnits = ex;
-            // drop the box on ourselves (the unit list contains us too).
-            // FIX (ESP): was gated on ex>0, so candidate-class units were never
-            // self-filtered and a wrong selfTr could eat the only real hero.
-            float tol = g_cmUnits ? 100.f : 1.f;
-            std::vector<GHero> keep;
-            keep.reserve(out.size());
-            for (auto& hh : out) {
-                if (haveSp) {
-                    float dx = hh.feet.x - sp.x, dy = hh.feet.y - sp.y, dz = hh.feet.z - sp.z;
-                    if (sqrtf(dx * dx + dy * dy + dz * dz) < tol) continue;   // that's us
-                }
-                keep.push_back(hh);
-            }
-            out.swap(keep);
-        }
-    }
-
-    if (g_visCount > 0) g_lastVisTime = CFAbsoluteTimeGetCurrent();
-
-    // deadlock guard: nothing on screen for a while -> forget lock + confidence, cycle again
-    if (!g_manual && CFAbsoluteTimeGetCurrent() - g_lastVisTime > 3.0) {
-        if (g_locked || g_confident) { g_locked = false; g_confident = false; }
-    }
-
-    // lock only when it looks like real units: visible AND (moving, has an hp field, or we know the class by name)
-    if (!g_locked && g_visCount >= 1 && (g_confident || g_manual || g_moveCount >= 1 || O_hp != 0)) g_locked = true;
-
-    // keep cycling candidates until locked (but never walk away from a confident hero-named class)
-    bool pinned = g_namedPickRank >= 70 && g_namedPick >= 0 && g_visCount > 0 &&
-                  g_namedPick < (int)g_namedCls.size() && g_candIdx < (int)g_cands.size() &&
-                  g_cands[g_candIdx] == g_namedCls[g_namedPick];
-    if (espOn && !g_locked && !pinned && !g_manual && g_cands_ready && !g_cands.empty()) {
-        double now = CFAbsoluteTimeGetCurrent();
-        if (now - g_candSince > 1.5) {
-            int nxt = g_candIdx + 1;
-            if (nxt >= (int)g_cands.size()) { nxt = 0; g_rounds++; }
-            set_candidate(nxt);
-        }
-    }
-
-    if (aimOn && g_camok && ctr && !out.empty()) {
-        GHero* best = nullptr;
-        float bd = 1e9f;
-        float lim = aimFov / (float)(sw > 0 ? sw : 1);
-        for (auto& g : out) {
-            if (!g.vis) continue;
-            float cx = g.hnx - 0.5f, cy = g.hny - 0.5f;
-            float dd = sqrtf(cx * cx + cy * cy);
-            if (dd < lim && dd < bd) { bd = dd; best = &g; }
-        }
-        if (best) {
-            GQuat q;
-            if (look_quat(g_campos, best->head, q) && M_setRot) {
-                void* a[1] = { &q };
-                il2_call(M_setRot, ctr, a);
-            }
-        }
-    }
-
-    g_heroes = std::move(out);
-}
-
-static void gm_tick_main(void) {
-    if (![NSThread isMainThread]) return;
-    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
-    if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
-
-    // 1) initialize the engine (il2cpp + UnityEngine + Camera). Drone works after this.
-    if (!g_inited) {
-        double now = CFAbsoluteTimeGetCurrent();
-        if (now - g_lastBoot < 3.0) return;
-        g_lastBoot = now;
-        il2_init();
-        return;
-    }
-
-    // 2) engine is live: camera + drone + esp run every tick, regardless of ESP discovery
-    gm_frame();
-
-    // 2b) no enemy units found for a while -> refresh the class list (throttled, so no lag)
-    {
-        static double lastUnitScan = 0;
-        double tn = CFAbsoluteTimeGetCurrent();
-        if (pref("TIFFANY_esp_enable", false) && g_cands_ready && g_childUnits == 0) {
-            if (lastUnitScan <= 0) lastUnitScan = tn;
-            else if (tn - lastUnitScan > 12.0) {
-                lastUnitScan = tn;
-                g_cands_ready = false;
-                g_scans = 0;
-                g_state = 1;
-                g_stage = "rescan units";
-            }
-        } else {
-            lastUnitScan = tn;
-        }
-    }
-
-    // 3) build / rebuild hero candidate list when needed
-    double now = CFAbsoluteTimeGetCurrent();
-    if (!g_locked && g_cands_ready && g_rounds >= 1 && g_rescans < 6) {
-        g_rounds = 0;
-        g_rescans++;
-        g_scans = 0;
-        g_state = 1;
-        g_stage = "rescan";
-        g_cands_ready = false;
-    }
-    if (!g_cands_ready) {
-        double iv = g_scans >= 15 ? 8.0 : 4.0;
-        if (now - g_lastDiscover > iv) {
-            g_lastDiscover = now;
-            discover();
-        }
-    }
-}
-
-// ---------------- overlay ----------------
-// small tap area in the bottom-right corner: tap = next candidate class (manual select)
-static CGRect g_tapRect(CGRect b) {
-    return CGRectMake(b.size.width * 0.5f - 108, 8, 216, 110);
-}
-static double g_touchT0 = 0;
-
-@interface GView : UIView @end
-@implementation GView
-- (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
-    return CGRectContainsPoint(g_tapRect(self.bounds), point) ? self : nil;
-}
-- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    g_touchT0 = CFAbsoluteTimeGetCurrent();
-}
-- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    UITouch* t = [touches anyObject];
-    if (!t) return;
-    CGPoint p = [t locationInView:self];
-    if (!CGRectContainsPoint(g_tapRect(self.bounds), p)) return;
-    if (CFAbsoluteTimeGetCurrent() - g_touchT0 < 0.45) return;   // hold ~half second
-    if (g_cands.empty()) return;
-    g_manual = true;
-    int nxt = g_candIdx + 1;
-    if (nxt >= (int)g_cands.size()) nxt = 0;
-    set_candidate(nxt);
-    g_locked = false;
-    g_confident = false;
-}
-- (void)drawRect:(CGRect)rect {
-    CGContextRef c = UIGraphicsGetCurrentContext();
-    if (!c) return;
-
-    UIFont* f = [UIFont fontWithName:@"Menlo" size:10];
-    if (!f) f = [UIFont boldSystemFontOfSize:10];
-    NSDictionary* at = @{ NSFontAttributeName: f,
-                          NSForegroundColorAttributeName: [UIColor colorWithRed:0.45f green:1.f blue:0.45f alpha:1.f] };
-
-    char info[768];
-    if (g_inited) {
-        snprintf(info, sizeof(info),
-                 "V6 %s\ncls:%s [%d/%zu] L:%d\nn:%d val:%d inf:%d vis:%d\ncam:%d units:%s fov:%.0f nf:%.0f\nobjs:%d enum:%d cands:%zu r:%d\nesp:%d drone:%d zoom:%.1f\nhp:%zu name:%zu",
-                 g_stage.c_str(),
-                 cname(g_heroCls).c_str(), g_candIdx + 1, g_cands.size(), g_locked ? 1 : 0,
-                 g_objcount, g_validCount, g_infrontCount, g_visCount,
-                 g_camok ? 1 : 0, g_cmUnits ? "cm" : "m", g_camfov, g_nativeFov,
-                 g_totalObjs, g_enumMode, g_cands.size(), g_rescans,
-                 pref("TIFFANY_esp_enable", false) ? 1 : 0,
-                 pref("TIFFANY_drone_enable", false) ? 1 : 0,
-                 preff("TIFFANY_drone_zoom", 1.6f),
-                 O_hp, O_name);
-    } else {
-        snprintf(info, sizeof(info), "V6 %s\nimg:%d objs:%d enum:%d s:%d",
-                 g_stage.c_str(), g_imgCount, g_totalObjs, g_enumMode, g_scans);
-    }
-    NSString* ls = [NSString stringWithUTF8String:info];
-    CGSize lsz = [ls sizeWithAttributes:at];
-    CGContextSetRGBFillColor(c, 0, 0, 0, 0.65);
-    CGContextFillRect(c, CGRectMake(4, 4, lsz.width + 10, lsz.height + 10));
-    [ls drawAtPoint:CGPointMake(9, 9) withAttributes:at];
-
-    // always-visible full candidate list (right side) so the real hero class can be spotted
-    if (!g_cands.empty()) {
-        NSMutableString* cs = [NSMutableString stringWithFormat:@"CANDS %zu\n", g_cands.size()];
-        int maxc = (int)g_cands.size(); if (maxc > 42) maxc = 42;
-        for (int i = 0; i < maxc; ++i) {
-            if (i == g_candIdx) [cs appendFormat:@">%d n%d %s\n", i + 1, g_candCount[i], cname(g_cands[i]).c_str()];
-            else [cs appendFormat:@" %d n%d %s\n", i + 1, g_candCount[i], cname(g_cands[i]).c_str()];
-        }
-        UIFont* cf = [UIFont fontWithName:@"Menlo" size:9];
-        if (!cf) cf = [UIFont systemFontOfSize:9];
-        NSDictionary* at2 = @{ NSFontAttributeName: cf,
-                               NSForegroundColorAttributeName: [UIColor colorWithRed:0.75f green:1.f blue:0.75f alpha:1.f] };
-        CGSize csz = [cs sizeWithAttributes:at2];
-        CGFloat cx0 = rect.size.width - csz.width - 14;
-        CGContextSetRGBFillColor(c, 0, 0, 0, 0.72);
-        CGContextFillRect(c, CGRectMake(cx0 - 6, 6, csz.width + 12, csz.height + 12));
-        [cs drawAtPoint:CGPointMake(cx0, 12) withAttributes:at2];
-    }
-
-    // named-class hits (bottom-left): tells us exactly which class names exist in this build
-    if (!g_namedName.empty()) {
-        NSMutableString* ns = [NSMutableString stringWithFormat:@"NAMED %zu", g_namedName.size()];
-        int shown = 0;
-        for (size_t i = 0; i < g_namedName.size() && shown < 12; ++i) {
-            if (g_namedCount[i] <= 0) continue;
-            [ns appendFormat:@"\n%s%s n=%d", ((int)i == g_namedPick) ? ">" : " ",
-             g_namedName[i].c_str(), g_namedCount[i]];
-            shown++;
-        }
-        UIFont* nf = [UIFont fontWithName:@"Menlo" size:9];
-        if (!nf) nf = [UIFont systemFontOfSize:9];
-        NSDictionary* at3 = @{ NSFontAttributeName: nf,
-                               NSForegroundColorAttributeName: [UIColor colorWithRed:1.f green:0.85f blue:0.4f alpha:1.f] };
-        CGSize nsz = [ns sizeWithAttributes:at3];
-        CGFloat nx0 = 8;
-        CGFloat ny0 = rect.size.height - nsz.height - 14;
-        CGContextSetRGBFillColor(c, 0, 0, 0, 0.72);
-        CGContextFillRect(c, CGRectMake(nx0 - 4, ny0 - 4, nsz.width + 10, nsz.height + 10));
-        [ns drawAtPoint:CGPointMake(nx0, ny0) withAttributes:at3];
-    }
-
-    // tap button (bottom-right): current class + "TAP = NEXT"
-    {
-        CGRect br = g_tapRect(rect);
-        CGContextSetRGBFillColor(c, 0, 0, 0, 0.7);
-        CGContextFillRect(c, br);
-        CGContextSetRGBStrokeColor(c, 0.4f, 1.f, 0.4f, 0.95f);
-        CGContextSetLineWidth(c, 1.2);
-        CGContextStrokeRect(c, br);
-
-        UIFont* bf = [UIFont fontWithName:@"Menlo" size:9];
-        if (!bf) bf = [UIFont systemFontOfSize:9];
-        NSDictionary* atb = @{ NSFontAttributeName: bf,
-                               NSForegroundColorAttributeName: [UIColor colorWithRed:0.6f green:1.f blue:0.6f alpha:1.f] };
-
-        const char* cn = (g_cands.empty() || g_candIdx >= (int)g_cands.size()) ? "-" : cname(g_cands[g_candIdx]).c_str();
-        int cn2 = (g_candIdx < (int)g_cands.size()) ? g_candCount[g_candIdx] : 0;
-        NSString* l1 = [NSString stringWithFormat:@"%s [%d/%zu]", cn, g_cands.empty() ? 0 : g_candIdx + 1, g_cands.size()];
-        NSString* l2 = [NSString stringWithFormat:@"n=%d  HOLD=NEXT", cn2];
-        NSString* l3 = [NSString stringWithFormat:@"vis=%d kid=%d lock=%d cam=%d esp=%d",
-                        g_visCount, g_childUnits, g_locked ? 1 : 0, g_camok ? 1 : 0,
-                        pref("TIFFANY_esp_enable", false) ? 1 : 0];
-        NSString* l4 = [NSString stringWithFormat:@"%s", g_unitDiag.empty() ? "-" : g_unitDiag.c_str()];
-        [l1 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 7) withAttributes:atb];
-        [l2 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 27) withAttributes:atb];
-        [l3 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 47) withAttributes:atb];
-        [l4 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 67) withAttributes:atb];
-    }
-
-    double now = CFAbsoluteTimeGetCurrent();
-    bool showPages = !g_diag.empty() && (g_state < 2 || (now - g_t0 < 60.0));
-    if (showPages) {
-        int per = 8;
-        int total = (int)g_diag.size();
-        int pages = (total + per - 1) / per;
-        if (pages < 1) pages = 1;
-        double t = now - g_t0;
-        int page = pages ? (int)((long long)(t / 3.0) % pages) : 0;
-        NSMutableString* s = [NSMutableString stringWithFormat:@"[%d/%d] %s\n", page + 1, pages, g_stage.c_str()];
-        for (int i = page * per; i < (page + 1) * per && i < total; ++i)
-            [s appendFormat:@"%s\n", g_diag[i].c_str()];
-        CGSize sz = [s sizeWithAttributes:at];
-        CGContextSetRGBFillColor(c, 0, 0, 0, 0.6);
-        CGContextFillRect(c, CGRectMake(4, 4 + lsz.height + 12, sz.width + 8, sz.height + 8));
-        [s drawAtPoint:CGPointMake(8, 4 + lsz.height + 16) withAttributes:at];
-    }
-
-    if (!pref("TIFFANY_esp_enable", false)) return;
-    // ESP ON => always draw whatever is visible for the selected class (no lock gating)
-    bool box = pref("TIFFANY_esp_box", true);
-    bool nm  = pref("TIFFANY_esp_name", true);
-    bool hp  = pref("TIFFANY_esp_health", true);
-    bool ds  = pref("TIFFANY_esp_distance", true);
-    bool ln  = pref("TIFFANY_esp_lines", true);
-    CGFloat W = rect.size.width, H = rect.size.height;
-    std::vector<CGPoint> drawn;
-    for (auto& g : g_heroes) {
-        if (!g.vis) continue;
-        CGFloat x1 = g.hnx * W, y1 = g.hny * H;
-        CGFloat x2 = g.fnx * W, y2 = g.fny * H;
-        CGFloat top = MIN(y1, y2), bot = MAX(y1, y2);
-        CGFloat h = bot - top;
-        if (h < 10) { bot = top + 10; h = 10; }       // guarantee a visible box
-        CGFloat cx = (x1 + x2) * 0.5f;
-        CGFloat cyc = (top + bot) * 0.5f;
-        // merge duplicate boxes for the same hero (class can have 2 objects per hero)
-        bool dup = false;
-        for (auto& p : drawn)
-            if (fabs(p.x - cx) < W * 0.035f && fabs(p.y - cyc) < H * 0.08f) { dup = true; break; }
-        if (dup) continue;
-        drawn.push_back(CGPointMake(cx, cyc));
-        CGFloat w = MAX(h * 0.45f, 16.f);
-        CGFloat lx = cx - w * 0.5f;
-        if (box) {
-            CGContextSetLineWidth(c, 1.5);
-            CGContextSetRGBStrokeColor(c, 1, 1, 1, .9);
-            CGContextStrokeRect(c, CGRectMake(lx, top, w, h));
-        }
-        if (hp) {
-            CGFloat hh = h * MIN(1.f, MAX(0.f, g.hp / 100.f));
-            CGContextSetRGBFillColor(c, 0, 0, 0, .55);
-            CGContextFillRect(c, CGRectMake(lx - 8, top, 3, h));
-            CGContextSetRGBFillColor(c, 0, 1, 0, .95);
-            CGContextFillRect(c, CGRectMake(lx - 8, top + (h - hh), 3, hh));
-        }
-        if (ln) {
-            CGContextSetRGBStrokeColor(c, 1, 1, 1, .25);
-            CGContextSetLineWidth(c, 1);
-            CGContextMoveToPoint(c, W * .5f, 0);
-            CGContextAddLineToPoint(c, cx, top);
-            CGContextStrokePath(c);
-        }
-        if (nm && !g.name.empty()) {
-            NSString* s = [NSString stringWithUTF8String:g.name.c_str()];
-            if (s) [s drawAtPoint:CGPointMake(lx, top - 15)
-                    withAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:11],
-                                      NSForegroundColorAttributeName: [UIColor whiteColor] }];
-        }
-        if (ds) {
-            NSString* s = [NSString stringWithFormat:@"%dM", (int)g.dist];
-            [s drawAtPoint:CGPointMake(lx, top - 28)
-             withAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:10],
-                               NSForegroundColorAttributeName: [UIColor yellowColor] }];
-        }
-    }
-}
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <zlib.h>
+
+// TIFFANY — LOCAL UI v0.4 (single file)
+// Floating "T" button -> panel like the screenshot. Everything local:
+// Apply only saves a choice in NSUserDefaults. No internet.
+
+static UIColor *C(uint32_t h){return [UIColor colorWithRed:((h>>16)&255)/255.0 green:((h>>8)&255)/255.0 blue:(h&255)/255.0 alpha:1];}
+static UIImage *S(NSString *n,CGFloat s){return [UIImage systemImageNamed:n withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:s weight:UIImageSymbolWeightSemibold]];}
+// Skin pack hosted on GitHub (upload Skins/Alucard_Star_Wars.zip to the repo)
+static NSString * const kTiffanyPackURL = @"https://raw.githubusercontent.com/sezkc16/TiffanyDyli/main/Skins/Alucard%20Star%20Wars%20by%20Toji_iOS.zip";
+@interface Tiff : NSObject
+@property (nonatomic,strong) UIWindow *win;
+@property (nonatomic,strong) UIButton *floatBtn,*restoreBtn,*closeBtn;
+@property (nonatomic,strong) UIView *panel,*side,*content,*gridBox;
+@property (nonatomic,strong) UIScrollView *grid,*sideScroll;
+@property (nonatomic,strong) UILabel *sub,*status;
+@property (nonatomic,strong) UITextField *search;
+@property (nonatomic,strong) NSArray *menu;
+@property (nonatomic,strong) NSMutableArray *sideBtns;
+@property (nonatomic,assign) NSInteger sec;
+@property (nonatomic,strong) NSString *q;
+@property (nonatomic,assign) BOOL show,installed;
+@property (nonatomic,strong) UITextField *licenseField;
+@property (nonatomic,strong) UILabel *licenseStatus;
+// method declarations (silences -Wobjc-method-access, needed when a
+// method is messagesent before its definition further down the file)
+- (void)rotated; - (UIWindow*)findWin; - (void)install; - (void)tryInstall:(NSInteger)n;
+- (void)makeFloat; - (void)dragFloat:(UIPanGestureRecognizer*)g; - (void)tapFloat;
+- (CGFloat)sideW; - (void)layout; - (void)makePanel; - (void)makeSide;
+- (void)sideStyles; - (void)sideTap:(UIButton*)b; - (void)close; - (void)showPanelBy:(BOOL)show;
+- (void)toast:(NSString*)text; - (NSString*)title; - (NSString*)heroName;
+- (NSString*)key:(NSString*)skin; - (void)build;
+- (void)searchChanged:(UITextField*)f; - (void)fillGrid;
+- (void)applyTap:(UIButton*)b; - (void)restoreAll;
+- (BOOL)isImportSection; - (NSString*)importFolder; - (NSArray*)importedFiles;
+- (void)fillImported;
+- (UIView*)importCard:(NSString*)file w:(CGFloat)w h:(CGFloat)h idx:(NSInteger)idx;
+- (void)buildSettingsInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (UIView*)settingsSwitchRowY:(CGFloat)y width:(CGFloat)cw title:(NSString*)title subtitle:(NSString*)subtitle on:(BOOL)on action:(SEL)sel;
+- (void)streamerToggled:(UISwitch*)sw; - (void)hapticsToggled:(UISwitch*)sw;
+- (void)opacityChanged:(UISlider*)sl; - (void)activateLicenseTapped:(UIButton*)btn;
+- (void)threeFingerTapped:(UITapGestureRecognizer*)g;
+- (void)buildESPInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (void)buildAimInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (void)espToggled:(UISwitch*)sw; - (void)aimToggled:(UISwitch*)sw;
+- (void)aimFovChanged:(UISlider*)sl; - (void)aimSmoothChanged:(UISlider*)sl;
+- (void)aimPartChanged:(UISegmentedControl*)sc;
+- (void)buildDroneInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch;
+- (void)droneToggled:(UISwitch*)sw; - (void)droneZoomChanged:(UISlider*)sl; - (void)droneFovChanged:(UISlider*)sl;
+- (UIView*)makePackCardWithWidth:(CGFloat)w height:(CGFloat)h;
+- (void)packApplyTapped:(UIButton*)btn;
+- (void)packRestoreTapped:(UIButton*)btn;
+- (void)downloadAndApplyPack; - (void)applyExtractedPack:(NSString*)extractDir;
+- (BOOL)extractPackAtPath:(NSString*)zipPath toFolder:(NSString*)destDir error:(NSString**)outErr;
+- (NSString*)packRelativePath:(NSString*)name;
+- (NSString*)findGameAssetsRoot;
+- (NSInteger)replacePackFilesFromDir:(NSString*)packDir gameRoot:(NSString*)root;
+- (void)restorePackFiles;
 @end
 
-@interface GLayer : NSObject
-@property (nonatomic, strong) UIWindow* win;
-@property (nonatomic, strong) GView* view;
-@property (nonatomic, strong) CADisplayLink* link;
-@end
-
-@implementation GLayer
-+ (instancetype)shared {
-    static GLayer* s;
-    static dispatch_once_t o;
-    dispatch_once(&o, ^{ s = [[GLayer alloc] init]; });
-    return s;
+@implementation Tiff
++ (instancetype)shared{static Tiff *t;static dispatch_once_t o;dispatch_once(&o,^{t=[[self alloc]init];});return t;}
+- (instancetype)init{
+  self=[super init];
+  if(self){
+    _sec=0;_q=@"";
+    _menu=@[@"Skins",@"Recall Effects",@"Drone View",@"Elimination",@"ESP",@"Aim Assist",@"Settings"];
+    _sideBtns=[NSMutableArray array];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(rotated) name:UIDeviceOrientationDidChangeNotification object:nil];
+  }
+  return self;
 }
-- (UIWindow*)findWin {
-    if (@available(iOS 13.0, *)) {
-        for (UIScene* sc in [UIApplication sharedApplication].connectedScenes) {
-            if ([sc isKindOfClass:[UIWindowScene class]] &&
-                sc.activationState == UISceneActivationStateForegroundActive) {
-                UIWindowScene* ws = (UIWindowScene*)sc;
-                for (UIWindow* w in ws.windows) if (w.isKeyWindow) return w;
-                return ws.windows.firstObject;
-            }
-        }
+- (void)rotated{if(self.panel&&!self.panel.hidden){[self layout];[self build];}}
+- (UIWindow*)findWin{
+  if(@available(iOS 13.0,*)){
+    for(UIScene *sc in [UIApplication sharedApplication].connectedScenes){
+      if([sc isKindOfClass:[UIWindowScene class]]&&sc.activationState==UISceneActivationStateForegroundActive){
+        UIWindowScene *ws=(UIWindowScene*)sc;
+        for(UIWindow *w in ws.windows)if(w.isKeyWindow)return w;
+        return ws.windows.firstObject;
+      }
     }
+  }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return [UIApplication sharedApplication].windows.firstObject;
+  return [UIApplication sharedApplication].windows.firstObject;
 #pragma clang diagnostic pop
 }
-- (void)start {
-    if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
-    UIWindow* w = [self findWin];
-    if (!w) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [self start]; });
-        return;
-    }
-    if (self.win != w) {
-        [self.view removeFromSuperview];
-        self.win = w;
-        self.view = [[GView alloc] initWithFrame:w.bounds];
-        self.view.backgroundColor = [UIColor clearColor];
-        self.view.opaque = NO;
-        self.view.userInteractionEnabled = YES;   // only the small hold-area actually takes touches
-        self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [w addSubview:self.view];
-        if (!self.link) {
-            self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-            [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-        }
-    }
-    self.view.frame = self.win.bounds;
-    [self.win bringSubviewToFront:self.view];
+- (void)install{if(self.installed)return;self.installed=YES;[self tryInstall:0];}
+- (void)tryInstall:(NSInteger)n{
+  UIWindow *w=[self findWin];
+  if(!w){if(n<30){dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [self tryInstall:n+1]; });}return;}
+  self.win=w;[self makeFloat];[self makePanel];
+  NSLog(@"[TIFFANY] UI installed");
 }
-- (void)tick:(CADisplayLink*)l {
-    CGRect b = self.view.bounds;
-    CGFloat sc = [UIScreen mainScreen].nativeScale;
-    if (b.size.width > 0 && b.size.height > 0) {
-        g_scale = sc > 0 ? sc : 2;
-        g_scrW = (int)(b.size.width * g_scale);
-        g_scrH = (int)(b.size.height * g_scale);
+- (void)makeFloat{
+  UIButton *b=[UIButton buttonWithType:UIButtonTypeCustom];
+  b.frame=CGRectMake(14,100,50,50);b.layer.cornerRadius=25;
+  b.backgroundColor=[C(0x10231A)colorWithAlphaComponent:0.92];
+  b.layer.borderWidth=1.5;b.layer.borderColor=C(0x2EE66B).CGColor;
+  b.layer.shadowColor=UIColor.blackColor.CGColor;b.layer.shadowOpacity=0.35;b.layer.shadowRadius=8;
+  [b setTitle:@"T" forState:UIControlStateNormal];
+  [b setTitleColor:C(0x2EE66B) forState:UIControlStateNormal];
+  b.titleLabel.font=[UIFont systemFontOfSize:23 weight:UIFontWeightBlack];
+  [b addTarget:self action:@selector(tapFloat) forControlEvents:UIControlEventTouchUpInside];
+  [b addGestureRecognizer:[[UIPanGestureRecognizer alloc]initWithTarget:self action:@selector(dragFloat:)]];
+  self.floatBtn=b;
+  b.hidden=[[NSUserDefaults standardUserDefaults]boolForKey:@"TIFFANY_streamer"];
+  [self.win addSubview:b];
+  UITapGestureRecognizer *tg=[[UITapGestureRecognizer alloc]initWithTarget:self action:@selector(threeFingerTapped:)];
+  tg.numberOfTouchesRequired=3;tg.numberOfTapsRequired=2;tg.cancelsTouchesInView=NO;
+  [self.win addGestureRecognizer:tg];
+}
+- (void)threeFingerTapped:(UITapGestureRecognizer*)g{
+  if(g.state!=UIGestureRecognizerStateRecognized) return;
+  BOOL streamer=[[NSUserDefaults standardUserDefaults]boolForKey:@"TIFFANY_streamer"];
+  if(streamer){
+    self.floatBtn.hidden=!self.floatBtn.hidden;
+    [self.win bringSubviewToFront:self.floatBtn];
+    NSLog(@"[TIFFANY] Streamer mode: icon %@", self.floatBtn.hidden?@"hidden":@"shown");
+  }else{
+    [self showPanelBy:!self.show];
+  }
+}
+- (void)dragFloat:(UIPanGestureRecognizer*)g{
+  UIView *w=self.floatBtn.superview;CGPoint t=[g translationInView:w];
+  CGRect f=self.floatBtn.frame;f.origin.x+=t.x;f.origin.y+=t.y;
+  f.origin.x=MAX(4,MIN(f.origin.x,w.bounds.size.width-f.size.width-4));
+  f.origin.y=MAX(4,MIN(f.origin.y,w.bounds.size.height-f.size.height-4));
+  self.floatBtn.frame=f;CGPoint z=t;z.x=0;z.y=0;[g setTranslation:z inView:w];
+}
+- (void)tapFloat{[self showPanelBy:!self.show];}
+- (CGFloat)sideW{return self.panel.bounds.size.width>=700?200:150;}
+- (void)layout{
+  if(!self.panel) return;
+  CGFloat sw = self.win.bounds.size.width;
+  CGFloat sh = self.win.bounds.size.height;
+  CGFloat pw = MIN(sw * 0.82, 780);
+  CGFloat ph = MIN(sh * 0.78, 500);
+  if(pw < 300) pw = sw - 16;
+  if(ph < 280) ph = sh - 16;
+  CGFloat sideW = [self sideW];
+  self.panel.frame = CGRectMake((sw - pw) / 2, (sh - ph) / 2, pw, ph);
+  self.side.frame = CGRectMake(0, 0, sideW, ph);
+  self.content.frame = CGRectMake(sideW, 0, pw - sideW, ph);
+  self.closeBtn.frame = CGRectMake(pw - 48, 10, 36, 36);
+  self.restoreBtn.frame = CGRectMake(10, ph - 52, sideW - 20, 38);
+  if(self.sideScroll){
+    self.sideScroll.frame = CGRectMake(0, 86, sideW, MAX(0, ph - 86 - 62));
+    self.sideScroll.contentSize = CGSizeMake(sideW, self.menu.count * 44 + 12);
+  }
+  for(UIButton *b in self.sideBtns){
+    b.frame = CGRectMake(10, b.frame.origin.y, sideW - 20, 36);
+  }
+}
+- (void)makePanel{
+  UIView *p=[[UIView alloc]init];
+  p.backgroundColor=C(0x0B0B0D);p.layer.cornerRadius=20;p.layer.masksToBounds=YES;
+  p.layer.borderWidth=1;p.layer.borderColor=C(0x26262A).CGColor;
+  p.layer.shadowColor=UIColor.blackColor.CGColor;p.layer.shadowOpacity=0.45;p.layer.shadowRadius=24;
+  p.hidden=YES;self.panel=p;[self.win addSubview:p];
+  [self makeSide];
+  self.content=[[UIView alloc]init];self.content.backgroundColor=C(0x0B0B0D);[p addSubview:self.content];
+  UIButton *x=[UIButton buttonWithType:UIButtonTypeCustom];
+  x.backgroundColor=C(0x1C1C1F);x.layer.cornerRadius=10;x.layer.masksToBounds=YES;
+  [x setImage:S(@"xmark",15) forState:UIControlStateNormal];x.tintColor=UIColor.whiteColor;
+  [x addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+  self.closeBtn=x;[p addSubview:x];
+  UILabel *st=[[UILabel alloc]init];
+  st.backgroundColor=[C(0x14532D)colorWithAlphaComponent:0.95];st.textColor=UIColor.whiteColor;
+  st.font=[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];st.textAlignment=NSTextAlignmentCenter;
+  st.layer.cornerRadius=12;st.layer.masksToBounds=YES;st.alpha=0;st.userInteractionEnabled=NO;
+  self.status=st;[p addSubview:st];
+  [self layout];
+}
+- (void)makeSide{
+  UIView *s=[[UIView alloc]init];s.backgroundColor=C(0x0B0B0D);self.side=s;[self.panel addSubview:s];
+  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(16,14,150,24)];
+  t.text=@"TIFFANY";t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:18 weight:UIFontWeightBlack];[s addSubview:t];
+  UILabel *v=[[UILabel alloc]initWithFrame:CGRectMake(16,40,150,14)];
+  v.text=@"LOCAL UI • v0.4";v.textColor=C(0x8E8E93);v.font=[UIFont systemFontOfSize:10 weight:UIFontWeightMedium];[s addSubview:v];
+  UIView *dot=[[UIView alloc]initWithFrame:CGRectMake(16,62,8,8)];
+  dot.backgroundColor=C(0x2EE66B);dot.layer.cornerRadius=4;[s addSubview:dot];
+  UILabel *on=[[UILabel alloc]initWithFrame:CGRectMake(30,58,150,16)];
+  on.text=@"Offline preview";on.textColor=C(0x2EE66B);on.font=[UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];[s addSubview:on];
+  UIScrollView *ss=[[UIScrollView alloc]initWithFrame:CGRectMake(0,86,200,300)];
+  ss.showsVerticalScrollIndicator=NO;[s addSubview:ss];self.sideScroll=ss;
+  CGFloat y=6;
+  for(NSInteger i=0;i<(NSInteger)self.menu.count;i++){
+    UIButton *b=[UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame=CGRectMake(10,y,180,36);b.tag=i;b.layer.cornerRadius=9;b.layer.masksToBounds=YES;
+    b.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeft;b.titleEdgeInsets=UIEdgeInsetsMake(0,12,0,0);
+    [b setTitle:self.menu[i] forState:UIControlStateNormal];
+    b.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    [b addTarget:self action:@selector(sideTap:) forControlEvents:UIControlEventTouchUpInside];
+    [ss addSubview:b];[self.sideBtns addObject:b];y+=44;
+  }
+  ss.contentSize=CGSizeMake(200,self.menu.count*44+12);
+  UIButton *r=[UIButton buttonWithType:UIButtonTypeCustom];
+  r.backgroundColor=[C(0x3B1114)colorWithAlphaComponent:0.55];r.layer.cornerRadius=10;
+  r.layer.borderWidth=1.5;r.layer.borderColor=C(0xFF4D4D).CGColor;
+  [r setTitle:@"Restore All" forState:UIControlStateNormal];
+  [r setTitleColor:C(0xFF6B6B) forState:UIControlStateNormal];
+  r.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  [r addTarget:self action:@selector(restoreAll) forControlEvents:UIControlEventTouchUpInside];
+  self.restoreBtn=r;[s addSubview:r];
+  [self sideStyles];
+}
+- (void)sideStyles{
+  for(NSInteger i=0;i<(NSInteger)self.sideBtns.count;i++){
+    UIButton *b=self.sideBtns[i];BOOL sel=(i==self.sec);
+    b.backgroundColor=sel?C(0x3A2F10):[UIColor clearColor];
+    [b setTitleColor:sel?C(0xFFD84D):C(0xE5E5EA) forState:UIControlStateNormal];
+  }
+}
+- (void)sideTap:(UIButton*)b{self.sec=b.tag;self.q=@"";[self sideStyles];[self build];}
+- (void)close{[self showPanelBy:NO];}
+- (void)showPanelBy:(BOOL)show{
+  if(!self.panel){[self makePanel];if(!self.panel)return;}
+  self.show=show;self.panel.hidden=!show;
+  if(show){[self layout];[self build];[self.win bringSubviewToFront:self.panel];[self.win bringSubviewToFront:self.floatBtn];}
+}
+- (void)toast:(NSString*)text{
+  CGFloat pw=self.panel.bounds.size.width,ph=self.panel.bounds.size.height;
+  self.status.text=text;self.status.frame=CGRectMake(pw/2-190,ph-58,380,38);
+  [self.panel bringSubviewToFront:self.status];
+  [UIView animateWithDuration:0.15 animations:^{self.status.alpha=1;}];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2.0*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+    [UIView animateWithDuration:0.25 animations:^{self.status.alpha=0;}];
+  });
+}
+- (NSString*)title{
+  return @[@"Hero Skins",@"Recall Effects",@"Drone View",@"Elimination Effects",@"ESP",@"Aim Assist",@"Settings"][self.sec];
+}
+- (NSString*)heroName{return self.menu[self.sec];}
+- (NSString*)key:(NSString*)skin{return [NSString stringWithFormat:@"TIFFANY_%ld_%@_%@",(long)self.sec,[self heroName],skin];}
+- (void)build{
+  for(UIView *v in [NSArray arrayWithArray:self.content.subviews])[v removeFromSuperview];
+  self.grid=nil;self.gridBox=nil;self.search=nil;self.sub=nil;
+  CGFloat cw=self.content.bounds.size.width,ch=self.content.bounds.size.height;
+  if(cw<=0){cw=self.panel.bounds.size.width-[self sideW];ch=self.panel.bounds.size.height;}
+  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(18,10,cw-80,24)];
+  t.text=[self title];t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+  [self.content addSubview:t];
+  if(self.sec==2){[self buildDroneInContent:self.content width:cw height:ch];return;}
+  if(self.sec==4){[self buildESPInContent:self.content width:cw height:ch];return;}
+  if(self.sec==5){[self buildAimInContent:self.content width:cw height:ch];return;}
+  if(self.sec==6){[self buildSettingsInContent:self.content width:cw height:ch];return;}
+  UIView *box=[[UIView alloc]initWithFrame:CGRectMake(18,42,cw-36,38)];
+  box.backgroundColor=C(0x1C1C1F);box.layer.cornerRadius=19;box.layer.masksToBounds=YES;[self.content addSubview:box];
+  UIImageView *mag=[[UIImageView alloc]initWithImage:S(@"magnifyingglass",14)];
+  mag.tintColor=C(0x98989F);mag.frame=CGRectMake(14,11,16,16);[box addSubview:mag];
+  UITextField *f=[[UITextField alloc]initWithFrame:CGRectMake(38,2,cw-90,32)];
+  f.text=self.q;f.textColor=UIColor.whiteColor;f.font=[UIFont systemFontOfSize:15];f.tintColor=C(0x2EE66B);
+  f.clearButtonMode=UITextFieldViewModeWhileEditing;
+  f.attributedPlaceholder=[[NSAttributedString alloc]initWithString:@"Search hero or skin..." attributes:@{NSForegroundColorAttributeName:C(0x98989F)}];
+  [f addTarget:self action:@selector(searchChanged:) forControlEvents:UIControlEventEditingChanged];
+  [box addSubview:f];self.search=f;
+  CGFloat gridY=108;
+  UILabel *sub=[[UILabel alloc]initWithFrame:CGRectMake(18,gridY-22,cw-36,18)];
+  sub.textColor=C(0xA1A1AA);sub.font=[UIFont systemFontOfSize:12];[self.content addSubview:sub];self.sub=sub;
+  UIScrollView *gs=[[UIScrollView alloc]initWithFrame:CGRectMake(0,gridY,cw,ch-gridY-10)];
+  gs.showsVerticalScrollIndicator=NO;[self.content addSubview:gs];self.grid=gs;
+  self.gridBox=[[UIView alloc]initWithFrame:CGRectMake(0,0,cw,ch)];[gs addSubview:self.gridBox];
+  [self fillGrid];
+}
+- (void)searchChanged:(UITextField*)f{
+  self.q=f.text?:@"";
+  [self fillGrid];
+}
+- (void)fillGrid{
+  if(!self.gridBox)return;
+  [self fillImported];
+}
+- (BOOL)isImportSection{return self.sec==0||self.sec==1||self.sec==3;}
+- (NSString*)importFolder{
+  NSString *name=@{@(0):@"Skins",@(1):@"Recall Effects",@(3):@"Elimination"}[@(self.sec)]?:@"Skins";
+  NSString *base=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+  return [base stringByAppendingPathComponent:[NSString stringWithFormat:@"Tiffany/%@",name]];
+}
+- (NSArray*)importedFiles{
+  NSString *dir=[self importFolder];
+  [[NSFileManager defaultManager]createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSArray *files=[[NSFileManager defaultManager]contentsOfDirectoryAtPath:dir error:nil];
+  return files?[files sortedArrayUsingSelector:@selector(compare:)]:@[];
+}
+- (void)fillImported{
+  for(UIView *v in [NSArray arrayWithArray:self.gridBox.subviews])[v removeFromSuperview];
+  NSMutableArray *list=[NSMutableArray array];
+  for(NSString *f in [self importedFiles])
+    if(!self.q.length||[[f lowercaseString]containsString:[self.q lowercaseString]])[list addObject:f];
+  self.sub.text=[NSString stringWithFormat:@"%@ · %lu added",self.menu[self.sec],(unsigned long)list.count];
+  CGFloat cw=self.gridBox.bounds.size.width;if(cw<=0)cw=self.content.bounds.size.width;if(cw<=0)cw=500;
+  NSInteger cols=cw>=520?3:2;CGFloat pad=12,cardW=(cw-pad*(cols+1))/cols,cardH=176;
+  NSInteger startIndex=0;
+  if(self.sec==0){
+    UIView *pack=[self makePackCardWithWidth:cardW height:cardH];
+    pack.frame=CGRectMake(pad,8,cardW,cardH);
+    [self.gridBox addSubview:pack];
+    startIndex=1;
+  }
+  if(!list.count&&self.sec!=0){
+    UILabel *e=[[UILabel alloc]initWithFrame:CGRectMake(20,54,cw-40,76)];
+    e.numberOfLines=0;e.textAlignment=NSTextAlignmentCenter;e.font=[UIFont systemFontOfSize:14];
+    e.textColor=C(0xA1A1AA);
+    e.text=[NSString stringWithFormat:@"No %@ added yet.\nItems will appear here\nonce added from the server.",self.menu[self.sec]];
+    [self.gridBox addSubview:e];
+    self.gridBox.frame=CGRectMake(0,0,cw,160);self.grid.contentSize=self.gridBox.bounds.size;
+    return;
+  }
+  for(NSInteger i=0;i<(NSInteger)list.count;i++){
+    UIView *card=[self importCard:list[i] w:cardW h:cardH idx:i];
+    NSInteger pos=i+startIndex;
+    card.frame=CGRectMake(pad+(pos%cols)*(cardW+pad),8+(pos/cols)*(cardH+pad),cardW,cardH);
+    [self.gridBox addSubview:card];
+  }
+  NSInteger totalItems=list.count+startIndex;
+  CGFloat total=8+((totalItems+cols-1)/cols)*(cardH+pad)+8;
+  self.gridBox.frame=CGRectMake(0,0,cw,total);self.grid.contentSize=CGSizeMake(cw,total);
+}
+- (UIView*)importCard:(NSString*)file w:(CGFloat)w h:(CGFloat)h idx:(NSInteger)idx{
+  UIView *card=[[UIView alloc]init];
+  card.backgroundColor=C(0x17171A);card.layer.cornerRadius=14;card.layer.masksToBounds=YES;
+  card.layer.borderWidth=1;card.layer.borderColor=C(0x232329).CGColor;
+  CGFloat side=MIN(76,w-24);
+  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake((w-side)/2,10,side,side)];
+  prev.layer.cornerRadius=12;prev.layer.masksToBounds=YES;[card addSubview:prev];
+  NSArray *pal=@[@[@(0x064E3B),@(0x065F46)],@[@(0x7C4A03),@(0xA16207)],@[@(0x6D0F1A),@(0x8F1626)]];
+  NSArray *cols=pal[idx%3];
+  CAGradientLayer *g=[CAGradientLayer layer];g.frame=prev.bounds;
+  g.colors=@[(id)C([cols[0]unsignedIntValue]).CGColor,(id)C([cols[1]unsignedIntValue]).CGColor];
+  g.startPoint=CGPointMake(0,0);g.endPoint=CGPointMake(1,1);[prev.layer addSublayer:g];
+  NSString *path=[[self importFolder]stringByAppendingPathComponent:file];
+  NSString *ext=file.pathExtension.lowercaseString;
+  BOOL isImg=[@[@"png",@"jpg",@"jpeg",@"heic",@"gif"]containsObject:ext];
+  UIImage *photo=isImg?[UIImage imageWithContentsOfFile:path]:nil;
+  if(photo){
+    UIImageView *iv=[[UIImageView alloc]initWithFrame:prev.bounds];
+    iv.image=photo;iv.contentMode=UIViewContentModeScaleAspectFill;iv.clipsToBounds=YES;
+    [prev addSubview:iv];
+  }else{
+    UIImage *im=S([ext isEqualToString:@"zip"]?@"archivebox.fill":@"doc.fill",30);
+    if(im){
+      UIImageView *iv=[[UIImageView alloc]initWithImage:im];
+      iv.tintColor=UIColor.whiteColor;iv.contentMode=UIViewContentModeScaleAspectFit;
+      iv.frame=CGRectMake(prev.bounds.size.width/2-18,prev.bounds.size.height/2-18,36,36);[prev addSubview:iv];
+    }else{
+      UILabel *gl=[[UILabel alloc]initWithFrame:prev.bounds];
+      gl.text=@"✦";gl.textColor=UIColor.whiteColor;gl.textAlignment=NSTextAlignmentCenter;gl.font=[UIFont systemFontOfSize:30];[prev addSubview:gl];
     }
-    gm_tick_main();
-    [self.view setNeedsDisplay];
+  }
+  CGFloat nameY=10+side+8;
+  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY,w-24,19)];
+  nm.text=file;nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  nm.textAlignment=NSTextAlignmentCenter;nm.lineBreakMode=NSLineBreakByTruncatingMiddle;[card addSubview:nm];
+  NSDictionary *attr=[[NSFileManager defaultManager]attributesOfItemAtPath:path error:nil];
+  double kb=attr?[attr[NSFileSize]doubleValue]/1024.0:0;
+  NSString *szStr=kb<1024?[NSString stringWithFormat:@"%.0f KB",kb]:[NSString stringWithFormat:@"%.1f MB",kb/1024.0];
+  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY+20,w-24,15)];
+  sb.textAlignment=NSTextAlignmentCenter;
+  sb.text=[NSString stringWithFormat:@"%@ · %@",ext.length?ext.uppercaseString:@"FILE",szStr];
+  sb.textColor=C(0x98989F);sb.font=[UIFont systemFontOfSize:11];[card addSubview:sb];
+  BOOL applied=[[NSUserDefaults standardUserDefaults]boolForKey:[self key:file]];
+  UIButton *ap=[UIButton buttonWithType:UIButtonTypeCustom];
+  ap.frame=CGRectMake(10,h-42,w-20,32);ap.layer.cornerRadius=10;ap.layer.masksToBounds=YES;ap.tag=idx;
+  [ap setTitle:applied?@"Applied ✓":@"Apply" forState:UIControlStateNormal];
+  ap.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+  ap.backgroundColor=applied?C(0x14532D):C(0x2ECC62);
+  [ap setTitleColor:applied?C(0x2EE66B):C(0x06210F) forState:UIControlStateNormal];
+  [ap addTarget:self action:@selector(applyTap:) forControlEvents:UIControlEventTouchUpInside];
+  objc_setAssociatedObject(ap,@selector(applyTap:),file,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [card addSubview:ap];
+  return card;
+}
+- (void)applyTap:(UIButton*)b{
+  NSString *name=objc_getAssociatedObject(b,@selector(applyTap:));if(!name)return;
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  for(NSString *f in [self importedFiles])[d removeObjectForKey:[self key:f]];
+  [d setBool:YES forKey:[self key:name]];[d synchronize];
+  UIImpactFeedbackGenerator *gen=[[UIImpactFeedbackGenerator alloc]initWithStyle:UIImpactFeedbackStyleLight];
+  [gen prepare];[gen impactOccurred];
+  [self fillGrid];
+  [self toast:[NSString stringWithFormat:@"Applied: %@ — %@ (local preview)",[self heroName],name]];
+}
+- (void)buildDroneInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,340);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  UIView *enRow=[self settingsSwitchRowY:8 width:cw title:@"Enable Drone View" subtitle:@"Zoomed-out camera view" on:[d boolForKey:@"TIFFANY_drone_enable"] action:@selector(droneToggled:)];
+  [sv addSubview:enRow];
+  float zoom=[d objectForKey:@"TIFFANY_drone_zoom"]?[d floatForKey:@"TIFFANY_drone_zoom"]:1.6f;
+  UIView *zRow=[[UIView alloc]initWithFrame:CGRectMake(18,74,cw-36,76)];
+  zRow.backgroundColor=C(0x17171A);zRow.layer.cornerRadius=12;zRow.layer.masksToBounds=YES;[sv addSubview:zRow];
+  UILabel *zt=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  zt.text=@"Camera Distance";zt.textColor=UIColor.whiteColor;zt.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[zRow addSubview:zt];
+  UILabel *zv=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  zv.tag=8804;zv.text=[NSString stringWithFormat:@"%.1fx",zoom];
+  zv.textColor=C(0x2EE66B);zv.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];zv.textAlignment=NSTextAlignmentRight;[zRow addSubview:zv];
+  UISlider *zsl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  zsl.minimumValue=1.0;zsl.maximumValue=3.0;zsl.value=zoom;
+  zsl.minimumTrackTintColor=C(0x2ECC62);zsl.maximumTrackTintColor=C(0x3A3A3F);zsl.thumbTintColor=UIColor.whiteColor;
+  [zsl addTarget:self action:@selector(droneZoomChanged:) forControlEvents:UIControlEventValueChanged];
+  [zRow addSubview:zsl];
+  float fov=[d objectForKey:@"TIFFANY_drone_fov"]?[d floatForKey:@"TIFFANY_drone_fov"]:75;
+  UIView *fRow=[[UIView alloc]initWithFrame:CGRectMake(18,162,cw-36,76)];
+  fRow.backgroundColor=C(0x17171A);fRow.layer.cornerRadius=12;fRow.layer.masksToBounds=YES;[sv addSubview:fRow];
+  UILabel *ft2=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  ft2.text=@"Camera FOV";ft2.textColor=UIColor.whiteColor;ft2.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[fRow addSubview:ft2];
+  UILabel *fv2=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  fv2.tag=8805;fv2.text=[NSString stringWithFormat:@"%ld",(long)lround(fov)];
+  fv2.textColor=C(0x2EE66B);fv2.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];fv2.textAlignment=NSTextAlignmentRight;[fRow addSubview:fv2];
+  UISlider *fsl2=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  fsl2.minimumValue=60;fsl2.maximumValue=100;fsl2.value=fov;
+  fsl2.minimumTrackTintColor=C(0x2ECC62);fsl2.maximumTrackTintColor=C(0x3A3A3F);fsl2.thumbTintColor=UIColor.whiteColor;
+  [fsl2 addTarget:self action:@selector(droneFovChanged:) forControlEvents:UIControlEventValueChanged];
+  [fRow addSubview:fsl2];
+  UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(18,250,cw-36,36)];
+  note.numberOfLines=2;note.text=@"Drone distance is stored locally as a preference on this device.";
+  note.textColor=C(0x98989F);note.font=[UIFont systemFontOfSize:11];[sv addSubview:note];
+}
+- (void)droneToggled:(UISwitch*)sw{
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:@"TIFFANY_drone_enable"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)droneZoomChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_drone_zoom"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8804];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%.1fx",sl.value];
+}
+- (void)droneFovChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_drone_fov"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8805];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%ld",(long)lround(sl.value)];
+}
+- (void)buildESPInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,440);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  NSArray *titles=@[@"Enable ESP",@"Box ESP",@"Name ESP",@"Health Bar",@"Distance",@"Snaplines"];
+  NSArray *subs=@[@"Master ESP switch",@"Draw box around heroes",@"Show hero names",@"Show HP bar above heroes",@"Show distance in meters",@"Draw lines from screen edge"];
+  NSArray *keys=@[@"TIFFANY_esp_enable",@"TIFFANY_esp_box",@"TIFFANY_esp_name",@"TIFFANY_esp_health",@"TIFFANY_esp_distance",@"TIFFANY_esp_lines"];
+  for(NSInteger i=0;i<(NSInteger)titles.count;i++){
+    BOOL on=[d objectForKey:keys[i]]==nil?(i!=0):[d boolForKey:keys[i]];
+    UIView *row=[self settingsSwitchRowY:8+i*66 width:cw title:titles[i] subtitle:subs[i] on:on action:@selector(espToggled:)];
+    for(UIView *v in row.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=i;
+    [sv addSubview:row];
+  }
+  UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(18,410,cw-36,20)];
+  note.text=@"Local toggles — saved on this device.";
+  note.textColor=C(0x98989F);note.font=[UIFont systemFontOfSize:11];[sv addSubview:note];
+}
+- (void)espToggled:(UISwitch*)sw{
+  NSArray *keys=@[@"TIFFANY_esp_enable",@"TIFFANY_esp_box",@"TIFFANY_esp_name",@"TIFFANY_esp_health",@"TIFFANY_esp_distance",@"TIFFANY_esp_lines"];
+  if(sw.tag<0||sw.tag>=(NSInteger)keys.count)return;
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:keys[sw.tag]];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)buildAimInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,470);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  UIView *masterRow=[self settingsSwitchRowY:8 width:cw title:@"Enable Aim Assist" subtitle:@"Master aim assist switch" on:[d boolForKey:@"TIFFANY_aim_enable"] action:@selector(aimToggled:)];
+  for(UIView *v in masterRow.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=0;
+  [sv addSubview:masterRow];
+  float fov=[d objectForKey:@"TIFFANY_aim_fov"]?[d floatForKey:@"TIFFANY_aim_fov"]:120;
+  UIView *fovRow=[[UIView alloc]initWithFrame:CGRectMake(18,74,cw-36,76)];
+  fovRow.backgroundColor=C(0x17171A);fovRow.layer.cornerRadius=12;fovRow.layer.masksToBounds=YES;[sv addSubview:fovRow];
+  UILabel *ft=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  ft.text=@"Aim FOV";ft.textColor=UIColor.whiteColor;ft.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[fovRow addSubview:ft];
+  UILabel *fv=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  fv.tag=8802;fv.text=[NSString stringWithFormat:@"%ld",(long)lround(fov)];
+  fv.textColor=C(0x2EE66B);fv.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];fv.textAlignment=NSTextAlignmentRight;[fovRow addSubview:fv];
+  UISlider *fsl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  fsl.minimumValue=50;fsl.maximumValue=300;fsl.value=fov;
+  fsl.minimumTrackTintColor=C(0x2ECC62);fsl.maximumTrackTintColor=C(0x3A3A3F);fsl.thumbTintColor=UIColor.whiteColor;
+  [fsl addTarget:self action:@selector(aimFovChanged:) forControlEvents:UIControlEventValueChanged];
+  [fovRow addSubview:fsl];
+  float smooth=[d objectForKey:@"TIFFANY_aim_smooth"]?[d floatForKey:@"TIFFANY_aim_smooth"]:8;
+  UIView *smRow=[[UIView alloc]initWithFrame:CGRectMake(18,162,cw-36,76)];
+  smRow.backgroundColor=C(0x17171A);smRow.layer.cornerRadius=12;smRow.layer.masksToBounds=YES;[sv addSubview:smRow];
+  UILabel *st=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  st.text=@"Smoothness";st.textColor=UIColor.whiteColor;st.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[smRow addSubview:st];
+  UILabel *svv=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  svv.tag=8803;svv.text=[NSString stringWithFormat:@"%ld",(long)lround(smooth)];
+  svv.textColor=C(0x2EE66B);svv.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];svv.textAlignment=NSTextAlignmentRight;[smRow addSubview:svv];
+  UISlider *ssl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  ssl.minimumValue=1;ssl.maximumValue=20;ssl.value=smooth;
+  ssl.minimumTrackTintColor=C(0x2ECC62);ssl.maximumTrackTintColor=C(0x3A3A3F);ssl.thumbTintColor=UIColor.whiteColor;
+  [ssl addTarget:self action:@selector(aimSmoothChanged:) forControlEvents:UIControlEventValueChanged];
+  [smRow addSubview:ssl];
+  UIView *partRow=[[UIView alloc]initWithFrame:CGRectMake(18,250,cw-36,66)];
+  partRow.backgroundColor=C(0x17171A);partRow.layer.cornerRadius=12;partRow.layer.masksToBounds=YES;[sv addSubview:partRow];
+  UILabel *pt=[[UILabel alloc]initWithFrame:CGRectMake(14,6,cw-64,18)];
+  pt.text=@"Target Part";pt.textColor=UIColor.whiteColor;pt.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[partRow addSubview:pt];
+  UISegmentedControl *seg=[[UISegmentedControl alloc]initWithItems:@[@"Head",@"Body",@"Feet"]];
+  seg.frame=CGRectMake(14,28,cw-64,32);
+  seg.tintColor=C(0x2ECC62);
+  seg.selectedSegmentIndex=[d objectForKey:@"TIFFANY_aim_part"]?[d integerForKey:@"TIFFANY_aim_part"]:0;
+  [seg addTarget:self action:@selector(aimPartChanged:) forControlEvents:UIControlEventValueChanged];
+  [partRow addSubview:seg];
+  BOOL vis=[d objectForKey:@"TIFFANY_aim_visible"]==nil?YES:[d boolForKey:@"TIFFANY_aim_visible"];
+  UIView *visRow=[self settingsSwitchRowY:328 width:cw title:@"Visible Check" subtitle:@"Only lock visible heroes" on:vis action:@selector(aimToggled:)];
+  for(UIView *v in visRow.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=1;
+  [sv addSubview:visRow];
+  UIView *fireRow=[self settingsSwitchRowY:394 width:cw title:@"Fire Button Only" subtitle:@"Aim only while holding fire button" on:[d boolForKey:@"TIFFANY_aim_fire"] action:@selector(aimToggled:)];
+  for(UIView *v in fireRow.subviews)if([v isKindOfClass:[UISwitch class]])v.tag=2;
+  [sv addSubview:fireRow];
+}
+- (void)aimToggled:(UISwitch*)sw{
+  NSArray *keys=@[@"TIFFANY_aim_enable",@"TIFFANY_aim_visible",@"TIFFANY_aim_fire"];
+  if(sw.tag<0||sw.tag>=(NSInteger)keys.count)return;
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:keys[sw.tag]];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)aimFovChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_aim_fov"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8802];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%ld",(long)lround(sl.value)];
+}
+- (void)aimSmoothChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_aim_smooth"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  UILabel *v=(UILabel*)[sl.superview viewWithTag:8803];
+  if([v isKindOfClass:[UILabel class]])v.text=[NSString stringWithFormat:@"%ld",(long)lround(sl.value)];
+}
+- (void)aimPartChanged:(UISegmentedControl*)sc{
+  [[NSUserDefaults standardUserDefaults]setInteger:sc.selectedSegmentIndex forKey:@"TIFFANY_aim_part"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (UIView*)settingsSwitchRowY:(CGFloat)y width:(CGFloat)cw title:(NSString*)title subtitle:(NSString*)subtitle on:(BOOL)on action:(SEL)sel{
+  UIView *row=[[UIView alloc]initWithFrame:CGRectMake(18,y,cw-36,58)];
+  row.backgroundColor=C(0x17171A);row.layer.cornerRadius=12;row.layer.masksToBounds=YES;
+  UILabel *t=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-110,20)];
+  t.text=title;t.textColor=UIColor.whiteColor;t.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[row addSubview:t];
+  UILabel *s=[[UILabel alloc]initWithFrame:CGRectMake(14,30,cw-110,16)];
+  s.text=subtitle;s.textColor=C(0x98989F);s.font=[UIFont systemFontOfSize:11];[row addSubview:s];
+  UISwitch *sw=[[UISwitch alloc]initWithFrame:CGRectMake(cw-36-65,14,51,31)];
+  sw.on=on;sw.onTintColor=C(0x2ECC62);
+  [sw addTarget:self action:sel forControlEvents:UIControlEventValueChanged];
+  [row addSubview:sw];
+  return row;
+}
+- (void)buildSettingsInContent:(UIView*)content width:(CGFloat)cw height:(CGFloat)ch{
+  UIScrollView *sv=[[UIScrollView alloc]initWithFrame:CGRectMake(0,42,cw,ch-44)];
+  sv.showsVerticalScrollIndicator=NO;sv.contentSize=CGSizeMake(cw,470);[content addSubview:sv];
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  [sv addSubview:[self settingsSwitchRowY:8 width:cw title:@"Streamer Mode" subtitle:@"ON = icon hidden · 3-finger double-tap shows icon" on:[d boolForKey:@"TIFFANY_streamer"] action:@selector(streamerToggled:)]];
+  BOOL haptics=[d objectForKey:@"TIFFANY_haptics"]==nil?YES:[d boolForKey:@"TIFFANY_haptics"];
+  [sv addSubview:[self settingsSwitchRowY:74 width:cw title:@"Haptic on Apply" subtitle:@"Light tap when an item is applied" on:haptics action:@selector(hapticsToggled:)]];
+  float opacity=[d objectForKey:@"TIFFANY_panel_opacity"]?[d floatForKey:@"TIFFANY_panel_opacity"]:1.0f;
+  if(self.panel)self.panel.alpha=opacity;
+  UIView *opRow=[[UIView alloc]initWithFrame:CGRectMake(18,140,cw-36,76)];
+  opRow.backgroundColor=C(0x17171A);opRow.layer.cornerRadius=12;opRow.layer.masksToBounds=YES;[sv addSubview:opRow];
+  UILabel *ot=[[UILabel alloc]initWithFrame:CGRectMake(14,8,cw-140,20)];
+  ot.text=@"Panel Opacity";ot.textColor=UIColor.whiteColor;ot.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[opRow addSubview:ot];
+  UILabel *ov=[[UILabel alloc]initWithFrame:CGRectMake(cw-36-104,8,90,20)];
+  ov.tag=8801;ov.text=[NSString stringWithFormat:@"%ld%%",(long)lround(opacity*100)];
+  ov.textColor=C(0x2EE66B);ov.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];ov.textAlignment=NSTextAlignmentRight;[opRow addSubview:ov];
+  UISlider *osl=[[UISlider alloc]initWithFrame:CGRectMake(16,40,cw-68,30)];
+  osl.minimumValue=0.8;osl.maximumValue=1.0;osl.value=opacity;
+  osl.minimumTrackTintColor=C(0x2ECC62);osl.maximumTrackTintColor=C(0x3A3A3F);osl.thumbTintColor=UIColor.whiteColor;
+  [osl addTarget:self action:@selector(opacityChanged:) forControlEvents:UIControlEventValueChanged];
+  [opRow addSubview:osl];
+  UILabel *lh=[[UILabel alloc]initWithFrame:CGRectMake(18,232,cw-36,16)];
+  lh.text=@"LICENSE KEY";lh.textColor=C(0x98989F);lh.font=[UIFont systemFontOfSize:12 weight:UIFontWeightBold];[sv addSubview:lh];
+  NSString *saved=[d stringForKey:@"TIFFANY_license_key"];
+  UITextField *lf=[[UITextField alloc]initWithFrame:CGRectMake(18,252,cw-36,44)];
+  lf.backgroundColor=C(0x17171A);lf.layer.cornerRadius=10;lf.layer.masksToBounds=YES;
+  lf.layer.borderWidth=1;lf.layer.borderColor=C(0x2EE66B).CGColor;
+  lf.textColor=UIColor.whiteColor;lf.font=[UIFont systemFontOfSize:15];lf.tintColor=C(0x2EE66B);
+  lf.autocapitalizationType=UITextAutocapitalizationTypeNone;lf.autocorrectionType=UITextAutocorrectionTypeNo;
+  lf.clearButtonMode=UITextFieldViewModeWhileEditing;
+  lf.attributedPlaceholder=[[NSAttributedString alloc]initWithString:@"Enter license key (8+ characters)" attributes:@{NSForegroundColorAttributeName:C(0x98989F)}];
+  UIView *pad=[[UIView alloc]initWithFrame:CGRectMake(0,0,12,44)];lf.leftView=pad;lf.leftViewMode=UITextFieldViewModeAlways;
+  if(saved){lf.text=saved;lf.secureTextEntry=YES;}
+  self.licenseField=lf;[sv addSubview:lf];
+  UIButton *act=[UIButton buttonWithType:UIButtonTypeCustom];
+  act.frame=CGRectMake(18,306,cw-36,40);act.layer.cornerRadius=10;act.layer.masksToBounds=YES;
+  act.backgroundColor=C(0x2ECC62);
+  [act setTitle:saved?@"Activated ✓":@"Activate Key" forState:UIControlStateNormal];
+  [act setTitleColor:C(0x06210F) forState:UIControlStateNormal];
+  act.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+  [act addTarget:self action:@selector(activateLicenseTapped:) forControlEvents:UIControlEventTouchUpInside];
+  [sv addSubview:act];
+  UILabel *lst=[[UILabel alloc]initWithFrame:CGRectMake(18,352,cw-36,18)];
+  lst.font=[UIFont systemFontOfSize:12];
+  if(saved){lst.text=@"Key saved on this device";lst.textColor=C(0x2EE66B);}
+  self.licenseStatus=lst;[sv addSubview:lst];
+  UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(18,378,cw-36,44)];
+  note.numberOfLines=2;note.font=[UIFont systemFontOfSize:11];note.textColor=C(0x98989F);
+  note.text=@"Local check only. Streamer Mode hides the floating icon — double-tap with 3 fingers to bring it back.";
+  [sv addSubview:note];
+}
+- (void)streamerToggled:(UISwitch*)sw{
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:@"TIFFANY_streamer"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  self.floatBtn.hidden=sw.on;
+  [self toast:sw.on?@"Streamer Mode ON — icon hidden":@"Streamer Mode OFF — icon shown"];
+}
+- (void)hapticsToggled:(UISwitch*)sw{
+  [[NSUserDefaults standardUserDefaults]setBool:sw.on forKey:@"TIFFANY_haptics"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+}
+- (void)opacityChanged:(UISlider*)sl{
+  [[NSUserDefaults standardUserDefaults]setFloat:sl.value forKey:@"TIFFANY_panel_opacity"];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  if(self.panel)self.panel.alpha=sl.value;
+  UILabel *ov=(UILabel*)[sl.superview viewWithTag:8801];
+  if([ov isKindOfClass:[UILabel class]])ov.text=[NSString stringWithFormat:@"%ld%%",(long)lround(sl.value*100)];
+}
+- (void)activateLicenseTapped:(UIButton*)btn{
+  NSString *k=[(self.licenseField.text?:@"")stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if(k.length>=8){
+    [[NSUserDefaults standardUserDefaults]setObject:k forKey:@"TIFFANY_license_key"];
+    [[NSUserDefaults standardUserDefaults]synchronize];
+    self.licenseField.secureTextEntry=YES;
+    [btn setTitle:@"Activated ✓" forState:UIControlStateNormal];
+    self.licenseStatus.text=@"License activated ✓ (local)";
+    self.licenseStatus.textColor=C(0x2EE66B);
+  }else{
+    self.licenseStatus.text=@"Invalid key — enter at least 8 characters.";
+    self.licenseStatus.textColor=C(0xFF6B6B);
+  }
+}
+- (UIView*)makePackCardWithWidth:(CGFloat)w height:(CGFloat)h{
+  UIView *card=[[UIView alloc]init];
+  card.backgroundColor=C(0x17171A);card.layer.cornerRadius=14;card.layer.masksToBounds=YES;
+  card.layer.borderWidth=1;card.layer.borderColor=C(0x232329).CGColor;
+  CGFloat side=MIN(76,w-24);
+  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake((w-side)/2,10,side,side)];
+  prev.layer.cornerRadius=12;prev.layer.masksToBounds=YES;[card addSubview:prev];
+  CAGradientLayer *g=[CAGradientLayer layer];g.frame=prev.bounds;
+  g.colors=@[(id)C(0x064E3B).CGColor,(id)C(0x065F46).CGColor];
+  g.startPoint=CGPointMake(0,0);g.endPoint=CGPointMake(1,1);[prev.layer addSublayer:g];
+  UIImage *im=S(@"sparkles",30);
+  if(im){
+    UIImageView *iv=[[UIImageView alloc]initWithImage:im];
+    iv.tintColor=UIColor.whiteColor;iv.contentMode=UIViewContentModeScaleAspectFit;
+    iv.frame=CGRectMake(prev.bounds.size.width/2-18,prev.bounds.size.height/2-18,36,36);[prev addSubview:iv];
+  }
+  CGFloat nameY=10+side+8;
+  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY,w-24,19)];
+  nm.text=@"Alucard — Star Wars";nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  nm.textAlignment=NSTextAlignmentCenter;nm.lineBreakMode=NSLineBreakByTruncatingMiddle;[card addSubview:nm];
+  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY+20,w-24,15)];
+  sb.textAlignment=NSTextAlignmentCenter;
+  sb.text=@"by Toji · ZIP pack";sb.textColor=C(0x98989F);sb.font=[UIFont systemFontOfSize:11];[card addSubview:sb];
+  BOOL applied=[[NSUserDefaults standardUserDefaults]boolForKey:[self key:@"Alucard Star Wars"]];
+  CGFloat btnW=(w-24)/2;
+  UIButton *ap=[UIButton buttonWithType:UIButtonTypeCustom];
+  ap.frame=CGRectMake(10,h-42,btnW,32);ap.layer.cornerRadius=10;ap.layer.masksToBounds=YES;
+  [ap setTitle:applied?@"Applied ✓":@"Apply" forState:UIControlStateNormal];
+  ap.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+  ap.backgroundColor=applied?C(0x14532D):C(0x2ECC62);
+  [ap setTitleColor:applied?C(0x2EE66B):C(0x06210F) forState:UIControlStateNormal];
+  [ap addTarget:self action:@selector(packApplyTapped:) forControlEvents:UIControlEventTouchUpInside];
+  [card addSubview:ap];
+  UIButton *rs=[UIButton buttonWithType:UIButtonTypeCustom];
+  rs.frame=CGRectMake(14+btnW,h-42,btnW,32);rs.layer.cornerRadius=10;rs.layer.masksToBounds=YES;
+  rs.backgroundColor=C(0x1C1C1F);
+  rs.layer.borderWidth=1.5;rs.layer.borderColor=C(0xFF4D4D).CGColor;
+  [rs setTitle:@"Restore" forState:UIControlStateNormal];
+  [rs setTitleColor:C(0xFF6B6B) forState:UIControlStateNormal];
+  rs.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  [rs addTarget:self action:@selector(packRestoreTapped:) forControlEvents:UIControlEventTouchUpInside];
+  [card addSubview:rs];
+  return card;
+}
+- (void)packApplyTapped:(UIButton*)btn{
+  (void)btn;
+  [self downloadAndApplyPack];
+}
+- (void)packRestoreTapped:(UIButton*)btn{
+  (void)btn;
+  [[NSUserDefaults standardUserDefaults]removeObjectForKey:[self key:@"Alucard Star Wars"]];
+  [[NSUserDefaults standardUserDefaults]synchronize];
+  [self toast:@"Restoring original skin..."];
+  [self restorePackFiles];
+  [self fillGrid];
+}
+- (NSString*)packRelativePath:(NSString*)name{
+  NSArray *comps=[name pathComponents];
+  NSUInteger start=0;
+  for(NSUInteger i=0;i<comps.count;i++){
+    if([comps[i] isEqualToString:@"ios"]){start=i+1;break;}
+  }
+  if(start==0&&comps.count>1)start=1;
+  if(start>=comps.count)return nil;
+  NSArray *rel=[comps subarrayWithRange:NSMakeRange(start,comps.count-start)];
+  for(NSString *c in rel)if([c isEqualToString:@".."])return nil;
+  return [NSString pathWithComponents:rel];
+}
+- (BOOL)extractPackAtPath:(NSString*)zipPath toFolder:(NSString*)destDir error:(NSString**)outErr{
+  NSData *zip=[NSData dataWithContentsOfFile:zipPath];
+  if(!zip){if(outErr)*outErr=@"Pack file not found";return NO;}
+  const uint8_t *bytes=(const uint8_t*)zip.bytes;
+  NSUInteger len=zip.length;
+  if(len<22){if(outErr)*outErr=@"Invalid zip file";return NO;}
+  NSInteger eocd=-1;
+  NSUInteger scanStart=len>66000?len-66000:0;
+  for(NSInteger i=(NSInteger)len-22;i>=(NSInteger)scanStart;i--){
+    if(bytes[i]==0x50&&bytes[i+1]==0x4b&&bytes[i+2]==0x05&&bytes[i+3]==0x06){eocd=i;break;}
+  }
+  if(eocd<0){if(outErr)*outErr=@"Invalid zip file mila — download check karo";return NO;}
+  uint16_t total=(uint16_t)(bytes[eocd+10]|(bytes[eocd+11]<<8));
+  uint32_t cdOffset=(uint32_t)(bytes[eocd+16]|(bytes[eocd+17]<<8)|(bytes[eocd+18]<<16)|((uint32_t)bytes[eocd+19]<<24));
+  NSUInteger p=cdOffset;
+  NSFileManager *fm=[NSFileManager defaultManager];
+  [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+  for(uint32_t n=0;n<total;n++){
+    if(p+46>len)break;
+    if(!(bytes[p]==0x50&&bytes[p+1]==0x4b&&bytes[p+2]==0x01&&bytes[p+3]==0x02))break;
+    uint16_t method=(uint16_t)(bytes[p+10]|(bytes[p+11]<<8));
+    uint32_t compSize=(uint32_t)(bytes[p+20]|(bytes[p+21]<<8)|(bytes[p+22]<<16)|((uint32_t)bytes[p+23]<<24));
+    uint32_t uncompSize=(uint32_t)(bytes[p+24]|(bytes[p+25]<<8)|(bytes[p+26]<<16)|((uint32_t)bytes[p+27]<<24));
+    uint16_t nameLen=(uint16_t)(bytes[p+28]|(bytes[p+29]<<8));
+    uint16_t extraLen=(uint16_t)(bytes[p+30]|(bytes[p+31]<<8));
+    uint16_t commentLen=(uint16_t)(bytes[p+32]|(bytes[p+33]<<8));
+    uint32_t localOff=(uint32_t)(bytes[p+42]|(bytes[p+43]<<8)|(bytes[p+44]<<16)|((uint32_t)bytes[p+45]<<24));
+    NSString *name=[[NSString alloc]initWithBytes:bytes+p+46 length:nameLen encoding:NSUTF8StringEncoding];
+    p+=46+nameLen+extraLen+commentLen;
+    if(!name||[name hasSuffix:@"/"])continue;
+    NSString *rel=[self packRelativePath:name];
+    if(!rel)continue;
+    if(localOff+30>len)continue;
+    const uint8_t *lp=bytes+localOff;
+    if(!(lp[0]==0x50&&lp[1]==0x4b&&lp[2]==0x03&&lp[3]==0x04))continue;
+    uint16_t lNameLen=(uint16_t)(lp[26]|(lp[27]<<8));
+    uint16_t lExtraLen=(uint16_t)(lp[28]|(lp[29]<<8));
+    const uint8_t *data=lp+30+lNameLen+lExtraLen;
+    NSData *fileData=nil;
+    if(method==0){
+      fileData=[NSData dataWithBytes:data length:compSize];
+    }else if(method==8){
+      NSMutableData *out=[NSMutableData dataWithLength:uncompSize];
+      z_stream strm;memset(&strm,0,sizeof(strm));
+      if(inflateInit2(&strm,-MAX_WBITS)!=Z_OK)continue;
+      strm.next_in=(Bytef*)data;strm.avail_in=(uInt)compSize;
+      strm.next_out=(Bytef*)out.mutableBytes;strm.avail_out=(uInt)uncompSize;
+      int r=inflate(&strm,Z_FINISH);
+      NSUInteger produced=(NSUInteger)strm.total_out;
+      inflateEnd(&strm);
+      if(r!=Z_STREAM_END&&r!=Z_OK){if(outErr)*outErr=@"Extract failed";return NO;}
+      [out setLength:produced];
+      fileData=out;
+    }else{
+      continue;
+    }
+    NSString *dest=[destDir stringByAppendingPathComponent:rel];
+    [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+    [fileData writeToFile:dest atomically:YES];
+  }
+  return YES;
+}
+- (NSString*)findGameAssetsRoot{
+  NSFileManager *fm=[NSFileManager defaultManager];
+  NSArray *bases=@[
+    [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject],
+    [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory,NSUserDomainMask,YES)firstObject],
+    [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory,NSUserDomainMask,YES)firstObject],
+    [NSBundle mainBundle].bundlePath,
+  ];
+  NSArray *probes=@[@"Art/ios/h/hero_alucard_skin.unity3d",@"ios/Art/ios/h/hero_alucard_skin.unity3d"];
+  for(NSString *base in bases){
+    if(!base)continue;
+    for(NSString *probe in probes){
+      NSString *probePath=[base stringByAppendingPathComponent:probe];
+      if([fm fileExistsAtPath:probePath]){
+        NSString *root=[[[probePath stringByDeletingLastPathComponent]stringByDeletingLastPathComponent]stringByDeletingLastPathComponent];
+        root=[root stringByDeletingLastPathComponent];
+        if([root rangeOfString:@"TiffanyPacks"].location==NSNotFound)return root;
+      }
+    }
+    NSUInteger baseDepth=[base componentsSeparatedByString:@"/"].count;
+    NSMutableArray *queue=[NSMutableArray arrayWithObject:base];
+    for(NSUInteger qi=0;qi<queue.count&&qi<20000;qi++){
+      NSString *dir=queue[qi];
+      NSArray *items=[fm contentsOfDirectoryAtPath:dir error:nil];
+      for(NSString *item in items){
+        if([item isEqualToString:@"TiffanyPacks"]||[item isEqualToString:@"TiffanyBackup"]||[item isEqualToString:@"Tiffany"])continue;
+        NSString *full=[dir stringByAppendingPathComponent:item];
+        BOOL isDir=NO;
+        if(![fm fileExistsAtPath:full isDirectory:&isDir]||!isDir)continue;
+        if([item isEqualToString:@"Art"]){
+          NSString *iosDir=[full stringByAppendingPathComponent:@"ios"];
+          BOOL iosIsDir=NO;
+          if([fm fileExistsAtPath:iosDir isDirectory:&iosIsDir]&&iosIsDir){
+            NSString *root=[full stringByDeletingLastPathComponent];
+            if([root rangeOfString:@"TiffanyPacks"].location==NSNotFound)return root;
+          }
+        }
+        if([full componentsSeparatedByString:@"/"].count<baseDepth+6)[queue addObject:full];
+      }
+    }
+  }
+  return nil;
+}
+- (NSInteger)replacePackFilesFromDir:(NSString*)packDir gameRoot:(NSString*)root{
+  NSFileManager *fm=[NSFileManager defaultManager];
+  NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+  NSString *backupBase=[docs stringByAppendingPathComponent:@"TiffanyBackup"];
+  NSDirectoryEnumerator *en=[fm enumeratorAtPath:packDir];
+  NSInteger replaced=0;
+  NSString *rel;
+  while((rel=[en nextObject])){
+    NSString *src=[packDir stringByAppendingPathComponent:rel];
+    BOOL isDir=NO;
+    if(![fm fileExistsAtPath:src isDirectory:&isDir]||isDir)continue;
+    NSString *dest=[root stringByAppendingPathComponent:rel];
+    if([fm fileExistsAtPath:dest]){
+      NSString *bak=[backupBase stringByAppendingPathComponent:rel];
+      [fm createDirectoryAtPath:[bak stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+      if([fm fileExistsAtPath:bak])[fm removeItemAtPath:bak error:nil];
+      [fm copyItemAtPath:dest toPath:bak error:nil];
+    }
+    [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+    if([fm copyItemAtPath:src toPath:dest error:nil])replaced++;
+  }
+  return replaced;
+}
+- (void)restorePackFiles{
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+    NSFileManager *fm=[NSFileManager defaultManager];
+    NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+    NSString *backupBase=[docs stringByAppendingPathComponent:@"TiffanyBackup"];
+    if(![fm fileExistsAtPath:backupBase]){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Backup nahi mila — pehle Apply karo"]; });
+      return;
+    }
+    NSString *root=[self findGameAssetsRoot];
+    if(!root||[root rangeOfString:@"TiffanyPacks"].location!=NSNotFound){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Game assets folder nahi mila"]; });
+      return;
+    }
+    NSDirectoryEnumerator *en=[fm enumeratorAtPath:backupBase];
+    NSString *rel;
+    while((rel=[en nextObject])){
+      NSString *src=[backupBase stringByAppendingPathComponent:rel];
+      BOOL isDir=NO;
+      if(![fm fileExistsAtPath:src isDirectory:&isDir]||isDir)continue;
+      NSString *dest=[root stringByAppendingPathComponent:rel];
+      [fm createDirectoryAtPath:[dest stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+      if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+      [fm copyItemAtPath:src toPath:dest error:nil];
+    }
+    [fm removeItemAtPath:backupBase error:nil];
+    dispatch_async(dispatch_get_main_queue(),^{
+      [self fillGrid];
+      [self toast:@"Skin pack restored ✓"];
+    });
+  });
+}
+- (void)applyExtractedPack:(NSString*)extractDir{
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+    NSString *root=[self findGameAssetsRoot];
+    if(!root||[root rangeOfString:@"TiffanyPacks"].location!=NSNotFound){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Game assets folder nahi mila"]; });
+      return;
+    }
+    NSInteger replaced=[self replacePackFilesFromDir:extractDir gameRoot:root];
+    if(replaced<=0){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Apply failed — 0 files replaced (game folder locked?)"]; });
+      return;
+    }
+    [[NSUserDefaults standardUserDefaults]setBool:YES forKey:[self key:@"Alucard Star Wars"]];
+    [[NSUserDefaults standardUserDefaults]synchronize];
+    dispatch_async(dispatch_get_main_queue(),^{
+      [self fillGrid];
+      [self toast:[NSString stringWithFormat:@"Skin applied ✓ (%ld files replaced)",(long)replaced]];
+    });
+  });
+}
+- (void)downloadAndApplyPack{
+  NSString *docs=[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES)firstObject];
+  NSString *packsDir=[docs stringByAppendingPathComponent:@"TiffanyPacks"];
+  [[NSFileManager defaultManager]createDirectoryAtPath:packsDir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString *zipPath=[packsDir stringByAppendingPathComponent:@"alucard.zip"];
+  NSString *extractDir=[packsDir stringByAppendingPathComponent:@"AlucardStarWars"];
+  NSString *marker=[extractDir stringByAppendingPathComponent:@"Art/ios/h/hero_alucard_skin.unity3d"];
+  if([[NSFileManager defaultManager]fileExistsAtPath:marker]){
+    [self toast:@"Applying skin pack..."];
+    [self applyExtractedPack:extractDir];
+    return;
+  }
+  [self toast:@"Downloading skin pack from GitHub..."];
+  NSURL *url=[NSURL URLWithString:kTiffanyPackURL];
+  NSURLSessionDownloadTask *task=[[NSURLSession sharedSession]downloadTaskWithURL:url completionHandler:^(NSURL *location,NSURLResponse *response,NSError *error){
+    if([response isKindOfClass:[NSHTTPURLResponse class]]){
+      NSInteger sc=((NSHTTPURLResponse*)response).statusCode;
+      if(sc!=200){
+        dispatch_async(dispatch_get_main_queue(),^{ [self toast:[NSString stringWithFormat:@"Download failed (HTTP %ld) — GitHub par zip check karo",(long)sc]]; });
+        return;
+      }
+    }
+    if(error||!location){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Download failed — internet ya GitHub URL check karo"]; });
+      return;
+    }
+    NSFileManager *fm=[NSFileManager defaultManager];
+    if([fm fileExistsAtPath:zipPath])[fm removeItemAtPath:zipPath error:nil];
+    BOOL ok=[fm copyItemAtURL:location toURL:[NSURL fileURLWithPath:zipPath] error:nil];
+    if(!ok){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Pack save failed"]; });
+      return;
+    }
+    NSData *head=[NSData dataWithContentsOfFile:zipPath options:NSDataReadingMappedIfSafe error:nil];
+    const uint8_t *hb=(const uint8_t*)head.bytes;
+    if(!head||head.length<4||hb[0]!=0x50||hb[1]!=0x4b){
+      dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"GitHub se zip nahi mila — Skins/Alucard_Star_Wars.zip upload check karo"]; });
+      return;
+    }
+    dispatch_async(dispatch_get_main_queue(),^{ [self toast:@"Extracting skin pack..."]; });
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),^{
+      [[NSFileManager defaultManager]removeItemAtPath:extractDir error:nil];
+      NSString *errDesc=nil;
+      BOOL ex=[self extractPackAtPath:zipPath toFolder:extractDir error:&errDesc];
+      if(!ex){
+        dispatch_async(dispatch_get_main_queue(),^{ [self toast:errDesc?:@"Extract failed"]; });
+        return;
+      }
+      [self applyExtractedPack:extractDir];
+    });
+  }];
+  [task resume];
+}
+- (void)restoreAll{
+  NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+  for(NSString *k in [d dictionaryRepresentation].allKeys)if([k hasPrefix:@"TIFFANY_"])[d removeObjectForKey:k];
+  [d synchronize];self.panel.alpha=1;
+  [self restorePackFiles];
+  [self fillGrid];[self toast:@"Restored all previews"];
 }
 @end
 
 __attribute__((constructor))
-static void GLayerBoot(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [[GLayer shared] start];
-        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer* t) {
-            [[GLayer shared] start];
-        }];
-    });
+static void TiffanyInit(void){
+  NSLog(@"[TIFFANY] Dylib loaded — LOCAL UI v0.4");
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+    [[Tiff shared] install];
+  });
 }
-
-// ===== TIFFANY END v6 OK : agar ye line dikhe to poora file save hua hai =====
