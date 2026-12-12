@@ -216,24 +216,37 @@ static IL2Obj* find_all(IL2Obj* typeObj, int* count) {
 }
 
 // ---------------- named class search ----------------
-// Unity side junk we never want to draw on
-static bool junk_name(const std::string& nm) {
+// Unity engine internals: never draw on these (Transform=n=83 mystery solved)
+static bool engine_base(const std::string& nm) {
     if (nm.empty()) return true;
+    return ci(nm, "transform") || ci(nm, "gameobject") || ci(nm, "monobehaviour") ||
+           ci(nm, "behaviour") || ci(nm, "component") || ci(nm, "renderer") ||
+           ci(nm, "collider") || ci(nm, "rigidbody") || ci(nm, "scene") ||
+           ci(nm, "prefab") || ci(nm, "canvas") || ci(nm, "camera") ||
+           ci(nm, "material") || ci(nm, "shader") || ci(nm, "texture") ||
+           ci(nm, "sprite") || ci(nm, "mesh") || ci(nm, "animation") ||
+           ci(nm, "pool") || ci(nm, "singleton") || ci(nm, "coroutine") ||
+           ci(nm, "scriptable") || ci(nm, "assetbundle") || ci(nm, "addressable");
+}
+
+// game-side junk we never want to draw on
+static bool junk_name(const std::string& nm) {
+    if (nm.empty() || engine_base(nm)) return true;
     return ci(nm, "data") || ci(nm, "config") || ci(nm, "effect") || ci(nm, "skin") ||
            ci(nm, "manager") || ci(nm, "mgr") || ci(nm, "ui") || ci(nm, "text") ||
-           ci(nm, "sprite") || ci(nm, "material") || ci(nm, "shader") || ci(nm, "audio") ||
-           ci(nm, "font") || ci(nm, "clip") || ci(nm, "texture") || ci(nm, "mesh") ||
-           ci(nm, "loading") || ci(nm, "camera") || ci(nm, "image") || ci(nm, "rect") ||
+           ci(nm, "audio") || ci(nm, "font") || ci(nm, "clip") ||
+           ci(nm, "loading") || ci(nm, "image") || ci(nm, "rect") ||
            ci(nm, "particle") || ci(nm, "trail") || ci(nm, "vfx") || ci(nm, "flare") ||
            ci(nm, "glow") || ci(nm, "bezier") || ci(nm, "util") || ci(nm, "script") ||
-           ci(nm, "profil") || ci(nm, "scan") || ci(nm, "animator") || ci(nm, "canvas") ||
+           ci(nm, "profil") || ci(nm, "scan") || ci(nm, "animator") ||
            ci(nm, "projectile") || ci(nm, "missile") || ci(nm, "bullet") || ci(nm, "skill") ||
            ci(nm, "summon") || ci(nm, "damage") || ci(nm, "buff") || ci(nm, "aura") ||
            ci(nm, "marker") || ci(nm, "cursor") || ci(nm, "indicator") || ci(nm, "guide") ||
            ci(nm, "shadow") || ci(nm, "decal") || ci(nm, "sound") || ci(nm, "voice") ||
            ci(nm, "joystick") || ci(nm, "arrow") || ci(nm, "ring") || ci(nm, "button") ||
            ci(nm, "panel") || ci(nm, "window") || ci(nm, "layout") || ci(nm, "localize") ||
-           ci(nm, "spine") || ci(nm, "assetbundle") || ci(nm, "singleton") || ci(nm, "helper");
+           ci(nm, "spine") || ci(nm, "helper") || ci(nm, "timer") || ci(nm, "input") ||
+           ci(nm, "network") || ci(nm, "frame") || ci(nm, "module") || ci(nm, "system");
 }
 
 // how hero-like a class name is (higher = more likely the thing we want boxes on)
@@ -468,11 +481,12 @@ static void discover(void) {
     }
 
     struct Cand { int score; int dist; int count; IL2Class* k; };
-    std::vector<Cand> cs;
+    std::vector<Cand> cs;       // clean game classes
+    std::vector<Cand> csLoose;  // fallback: only Unity internals removed
     for (auto& e : hist) {
         std::string nm = cname(e.first);
-        if (e.second < 1 || e.second > 120) continue;
-        if (junk_name(nm)) continue;
+        if (e.second < 1 || e.second > 60) continue;
+        if (engine_base(nm)) continue;
 
         int sc = 0;
         int r = name_rank(nm);
@@ -492,8 +506,11 @@ static void discover(void) {
         }
 
         int dist = e.second > 10 ? e.second - 10 : 10 - e.second;
-        cs.push_back(Cand{ sc + fsc, dist, e.second, k });
+        Cand cd{ sc + fsc, dist, e.second, k };
+        if (junk_name(nm)) csLoose.push_back(cd);
+        else cs.push_back(cd);
     }
+    if (cs.size() < 2) cs.insert(cs.end(), csLoose.begin(), csLoose.end());
     std::sort(cs.begin(), cs.end(), [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.dist != b.dist) return a.dist < b.dist;
@@ -951,7 +968,7 @@ static double g_touchT0 = 0;
         int cn2 = (g_candIdx < (int)g_cands.size()) ? g_candCount[g_candIdx] : 0;
         NSString* l1 = [NSString stringWithFormat:@"%s [%d/%zu]", cn, g_cands.empty() ? 0 : g_candIdx + 1, g_cands.size()];
         NSString* l2 = [NSString stringWithFormat:@"n=%d  HOLD=NEXT", cn2];
-        NSString* l3 = [NSString stringWithFormat:@"vis=%d lock=%d", g_visCount, g_locked ? 1 : 0];
+        NSString* l3 = [NSString stringWithFormat:@"vis=%d lock=%d cam=%d", g_visCount, g_locked ? 1 : 0, g_camok ? 1 : 0];
         [l1 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 7) withAttributes:atb];
         [l2 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 27) withAttributes:atb];
         [l3 drawAtPoint:CGPointMake(br.origin.x + 6, br.origin.y + 47) withAttributes:atb];
