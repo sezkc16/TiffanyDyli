@@ -293,7 +293,7 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
   self.sub.text=self.sec==0?[NSString stringWithFormat:@"%@ · %lu demo previews",[self heroName],(unsigned long)list.count]
                             :[NSString stringWithFormat:@"%@ · local previews",self.menu[self.sec]];
   CGFloat cw=self.gridBox.bounds.size.width;if(cw<=0)cw=self.content.bounds.size.width;if(cw<=0)cw=500;
-  NSInteger cols=cw>=520?3:2;CGFloat pad=12,cardW=(cw-pad*(cols+1))/cols,cardH=176;
+  NSInteger cols=cw>=520?3:2;CGFloat pad=12,cardW=(cw-pad*(cols+1))/cols,cardH=168;
   if(!list.count){
     UILabel *e=[[UILabel alloc]initWithFrame:CGRectMake(20,40,cw-40,60)];
     e.text=@"No previews match your search.";e.textColor=C(0xA1A1AA);e.font=[UIFont systemFontOfSize:15];e.textAlignment=NSTextAlignmentCenter;
@@ -311,9 +311,8 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
   UIView *card=[[UIView alloc]init];
   card.backgroundColor=C(0x17171A);card.layer.cornerRadius=14;card.layer.masksToBounds=YES;
   card.layer.borderWidth=1;card.layer.borderColor=C(0x232329).CGColor;
-  CGFloat side=MIN(76,w-24);
-  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake((w-side)/2,10,side,side)];
-  prev.layer.cornerRadius=12;prev.layer.masksToBounds=YES;[card addSubview:prev];
+  UIView *prev=[[UIView alloc]initWithFrame:CGRectMake(8,8,w-16,68)];
+  prev.layer.cornerRadius=10;prev.layer.masksToBounds=YES;[card addSubview:prev];
   CAGradientLayer *g=[CAGradientLayer layer];g.frame=prev.bounds;
   g.colors=@[(id)C([skin[@"a"]unsignedIntValue]).CGColor,(id)C([skin[@"b"]unsignedIntValue]).CGColor];
   g.startPoint=CGPointMake(0,0);g.endPoint=CGPointMake(1,1);[prev.layer addSublayer:g];
@@ -326,11 +325,9 @@ static NSDictionary *HR(NSString *n,NSArray *s){return @{@"n":n,@"s":s};}
     UILabel *gl=[[UILabel alloc]initWithFrame:prev.bounds];
     gl.text=@"✦";gl.textColor=UIColor.whiteColor;gl.textAlignment=NSTextAlignmentCenter;gl.font=[UIFont systemFontOfSize:30];[prev addSubview:gl];
   }
-  CGFloat nameY=10+side+8;
-  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY,w-24,19)];
-  nm.text=skin[@"n"];nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];nm.textAlignment=NSTextAlignmentCenter;[card addSubview:nm];
-  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,nameY+20,w-24,15)];
-  sb.textAlignment=NSTextAlignmentCenter;
+  UILabel *nm=[[UILabel alloc]initWithFrame:CGRectMake(12,82,w-24,19)];
+  nm.text=skin[@"n"];nm.textColor=UIColor.whiteColor;nm.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];[card addSubview:nm];
+  UILabel *sb=[[UILabel alloc]initWithFrame:CGRectMake(12,102,w-24,15)];
   sb.text=@"Local preview";sb.textColor=C(0x98989F);sb.font=[UIFont systemFontOfSize:11];[card addSubview:sb];
   BOOL applied=[[NSUserDefaults standardUserDefaults]boolForKey:[self key:skin[@"n"]]];
   UIButton *ap=[UIButton buttonWithType:UIButtonTypeCustom];
