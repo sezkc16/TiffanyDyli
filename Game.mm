@@ -654,73 +654,111 @@ static bool project_pt(IL2Obj* cam, const GVec3& p, float& nx, float& ny, int sw
 
 // Enemy/ally units via the transform hierarchy of our own hero. Only cheap Transform calls
 // (get_parent / get_childCount / GetChild) - no scene scan, so nothing can lag or crash.
-static int extra_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int sw, int sh) {
-    if (!cam || !selfTr || !M_trKids || !M_trChild || !M_trParent || !M_getPos) return 0;
-    float heroH = g_cmUnits ? 180.f : 1.8f;
-    float nearY = g_cmUnits ? 900.f : 9.f;
-    float spreadMin = g_cmUnits ? 250.f : 2.5f;
-    float selfTol = g_cmUnits ? 80.f : 0.8f;
-    GVec3 selfPos = bx_vec(il2_call(M_getPos, selfTr, nullptr));
-    IL2Obj* cur = selfTr;
+// The container we find is cached, so the boxes stay put instead of disappearing.
+static IL2Obj* g_unitRoot = nullptr;     // cached unit container transform
+static GVec3   g_selfPos;                // last known position of our own hero
+static bool    g_selfPosOk = false;
 
-    for (int up = 0; up < 6; ++up) {
+static int collect_root(IL2Obj* cam, IL2Obj* root, const GVec3& selfPos,
+                        std::vector<GHero>& out, int sw, int sh) {
+    if (!root) return -1;
+    int cc = bx_i32(il2_call(M_trKids, root, nullptr), 0);
+    if (cc < 2 || cc > 120) return -1;   // not a unit container
+
+    float heroH = g_cmUnits ? 180.f : 1.8f;
+    float nearY = g_cmUnits ? 2500.f : 25.f;
+    float selfTol = g_cmUnits ? 100.f : 1.f;
+
+    std::vector<GVec3> ps;
+    for (int i = 0; i < cc; ++i) {
+        int32_t idx = i;
+        void* a[1] = { &idx };
+        IL2Obj* ch = il2_call(M_trChild, root, a);
+        if (!ch) continue;
+        GVec3 p = bx_vec(il2_call(M_getPos, ch, nullptr));
+        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        if (g_selfPosOk && fabsf(p.y - selfPos.y) > nearY) continue;
+        float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+        if (g_selfPosOk && sqrtf(dx * dx + dy * dy + dz * dz) < selfTol) continue;   // ourselves
+        bool dup = false;
+        for (size_t j = 0; j < ps.size(); ++j) {
+            float ex = ps[j].x - p.x, ez = ps[j].z - p.z;
+            if (sqrtf(ex * ex + ez * ez) < selfTol) { dup = true; break; }
+        }
+        if (!dup) ps.push_back(p);
+    }
+
+    for (size_t i = 0; i < ps.size(); ++i) {
+        GHero g;
+        g.feet = ps[i];
+        g.head = GVec3{ ps[i].x, ps[i].y + heroH, ps[i].z };
+        g.hp = 100.f;
+        g.name.clear();
+        float dx = ps[i].x - g_campos.x, dy = ps[i].y - g_campos.y, dz = ps[i].z - g_campos.z;
+        g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
+        g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
+        float fnx, fny, hnx, hny;
+        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+        if (okf) g_infrontCount++;
+        if (okf && okh) {
+            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
+            if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
+                g.vis = true; g_visCount++;
+            }
+        }
+        out.push_back(g);
+    }
+    return (int)ps.size();
+}
+
+static int extra_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int sw, int sh) {
+    if (!cam || !M_trKids || !M_trChild || !M_getPos) return 0;
+
+    if (selfTr) {
+        GVec3 p = bx_vec(il2_call(M_getPos, selfTr, nullptr));
+        if (!(p.x == 0 && p.y == 0 && p.z == 0)) { g_selfPos = p; g_selfPosOk = true; }
+    }
+
+    // 1) cached container: just read its children (stable + cheapest)
+    if (g_unitRoot) {
+        std::vector<GHero> tmp;
+        int r = collect_root(cam, g_unitRoot, g_selfPos, tmp, sw, sh);
+        if (r >= 0) {
+            out.insert(out.end(), tmp.begin(), tmp.end());
+            if (r > 0) return r;
+        } else {
+            g_unitRoot = nullptr;   // container gone (scene change), search again
+        }
+    }
+
+    // 2) walk up from our own hero and take the first parent that holds spread-out children
+    if (!selfTr || !M_trParent) return 0;
+    float spreadMin = g_cmUnits ? 120.f : 1.2f;
+    IL2Obj* cur = selfTr;
+    for (int up = 0; up < 7; ++up) {
         IL2Obj* par = il2_call(M_trParent, cur, nullptr);
         if (!par) break;
         cur = par;
         int cc = bx_i32(il2_call(M_trKids, cur, nullptr), 0);
-        if (cc < 2 || cc > 100) continue;
+        if (cc < 2 || cc > 120) continue;
 
-        std::vector<GVec3> ps;
-        for (int i = 0; i < cc; ++i) {
-            int32_t idx = i;
-            void* a[1] = { &idx };
-            IL2Obj* ch = il2_call(M_trChild, cur, a);
-            if (!ch) continue;
-            GVec3 p = bx_vec(il2_call(M_getPos, ch, nullptr));
-            if (p.x == 0 && p.y == 0 && p.z == 0) continue;
-            if (fabsf(p.y - selfPos.y) > nearY) continue;
-            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-            if (sqrtf(dx * dx + dy * dy + dz * dz) < selfTol) continue;   // ourselves
-            bool dup = false;
-            for (size_t j = 0; j < ps.size(); ++j) {
-                float ex = ps[j].x - p.x, ez = ps[j].z - p.z;
-                if (sqrtf(ex * ex + ez * ez) < selfTol) { dup = true; break; }
-            }
-            if (!dup) ps.push_back(p);
-        }
-        if (ps.empty()) continue;
+        std::vector<GHero> tmp;
+        int got = collect_root(cam, cur, g_selfPos, tmp, sw, sh);
+        if (got < 2) continue;
 
         float sp = 0;
-        for (size_t i = 1; i < ps.size(); ++i) {
-            float dx = ps[i].x - ps[0].x, dz = ps[i].z - ps[0].z;
+        for (size_t i = 1; i < tmp.size(); ++i) {
+            float dx = tmp[i].feet.x - tmp[0].feet.x, dz = tmp[i].feet.z - tmp[0].feet.z;
             float d = sqrtf(dx * dx + dz * dz);
             if (d > sp) sp = d;
         }
         if (sp < spreadMin) continue;    // bones / small effects, not units
 
-        for (size_t i = 0; i < ps.size(); ++i) {
-            GHero g;
-            g.feet = ps[i];
-            g.head = GVec3{ ps[i].x, ps[i].y + heroH, ps[i].z };
-            g.hp = 100.f;
-            g.name.clear();
-            float dx = ps[i].x - g_campos.x, dy = ps[i].y - g_campos.y, dz = ps[i].z - g_campos.z;
-            g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
-            g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-            float fnx, fny, hnx, hny;
-            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-            if (okf) g_infrontCount++;
-            if (okf && okh) {
-                g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                if (fnx > -0.75f && fnx < 1.75f && fny > -0.75f && fny < 1.75f) {
-                    g.vis = true; g_visCount++;
-                }
-            }
-            out.push_back(g);
-        }
-        dlog("units via transform: %zu (up %d cc %d)", ps.size(), up + 1, cc);
-        return (int)ps.size();
+        g_unitRoot = cur;                // remember it
+        out.insert(out.end(), tmp.begin(), tmp.end());
+        dlog("units via transform: %d (up %d cc %d)", got, up + 1, cc);
+        return got;
     }
     return 0;
 }
@@ -872,21 +910,22 @@ static void gm_frame(void) {
     // ENEMIES: units found from our own hero's transform hierarchy. Added on top of the class
     // list, so the old (working) magnet behaviour stays exactly the same.
     g_childUnits = 0;
-    if (espOn && g_camok && selfTr) {
+    if (espOn && g_camok) {
         int ex = extra_units(cam, selfTr, out, sw, sh);
         if (ex > 0) {
             g_childUnits = ex;
             // drop the box on ourselves (class list usually contains only our own hero)
-            GVec3 sp = bx_vec(M_getPos ? il2_call(M_getPos, selfTr, nullptr) : nullptr);
-            float tol = g_cmUnits ? 80.f : 0.8f;
-            std::vector<GHero> keep;
-            keep.reserve(out.size());
-            for (auto& hh : out) {
-                float dx = hh.feet.x - sp.x, dy = hh.feet.y - sp.y, dz = hh.feet.z - sp.z;
-                if (sqrtf(dx * dx + dy * dy + dz * dz) < tol) continue;   // that's us
-                keep.push_back(hh);
+            if (g_selfPosOk) {
+                float tol = g_cmUnits ? 100.f : 1.f;
+                std::vector<GHero> keep;
+                keep.reserve(out.size());
+                for (auto& hh : out) {
+                    float dx = hh.feet.x - g_selfPos.x, dy = hh.feet.y - g_selfPos.y, dz = hh.feet.z - g_selfPos.z;
+                    if (sqrtf(dx * dx + dy * dy + dz * dz) < tol) continue;   // that's us
+                    keep.push_back(hh);
+                }
+                out.swap(keep);
             }
-            out.swap(keep);
         }
     }
 
