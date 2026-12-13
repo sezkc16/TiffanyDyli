@@ -805,6 +805,7 @@ static std::string rd_name(uintptr_t str) {
 
 struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hnx, hny, fnx, fny;
                IL2Obj* srcTr = nullptr;
+               int parts = 1;   // renderer parts in this cluster (hero >> creep)
                IL2Obj* srcObj = nullptr; uintptr_t hpOff = 0, nameOff = 0; float hpMax = 0; };
 static std::vector<GHero> g_heroes;
 static GVec3 g_campos;
@@ -1338,7 +1339,6 @@ static int moving_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
 // Only class pointers are remembered (they live as long as the app) - no object pointer is ever
 // cached, so the game cannot crash from this.
 static IL2Class* g_grpBase = nullptr;
-static GVec3 g_anchorP{}; static bool g_anchorFound = false;   // screen-center self (group anchor)
 static int        g_grpLvl  = 0;
 static double     g_grpT    = 0;
 static std::map<IL2Class*, unsigned char> g_grpMemo;
@@ -1380,10 +1380,8 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             IL2Class* k = P_objcls(o);
             if (!k) continue;
             if (creep_name(cname(k))) continue;   // FIX (ESP): keep creeps out of the family sample
-            // FIX (classic G0): hero LOGIC objects are not Components -- the old
-            // gate excluded the entire hero family from the sample. tr_of()
-            // reads their transform FIELD instead.
-            IL2Obj* tr = tr_of((IL2Obj*)o, k);
+            if (K_comp && !is_component(k)) continue;   // ONLY components have a Transform
+            IL2Obj* tr = il2_call(M_getTr, o, nullptr);
             if (!tr) continue;
             GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
             if (p.x == 0 && p.y == 0 && p.z == 0) continue;
@@ -1392,20 +1390,6 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
 
         float anchorLim = g_cmUnits ? 400.f : 4.f;
         float spreadLim = g_cmUnits ? 200.f : 2.f;
-        // FIX (classic G0): anchor = sample object nearest SCREEN CENTER (the
-        // camera is glued to our hero), not the passed-in candidate selfTr
-        // which pointed at SDK singletons. This is what makes the family test
-        // actually find the hero group in a real match.
-        g_anchorFound = false;
-        {   float bestCD = 1e9f;
-            for (size_t i = 0; i < pp.size(); ++i) {
-                float nx, ny;
-                if (!project_pt(cam, pp[i], nx, ny, sw, sh)) continue;
-                float cx = nx - 0.5f, cy = ny - 0.5f, cd = cx*cx + cy*cy;
-                if (cd < bestCD) { bestCD = cd; g_anchorP = pp[i]; g_anchorFound = true; }
-            }
-            if (bestCD > 0.09f) g_anchorFound = false;   // nobody near center: no anchor
-        }
         for (int lvl = 1; lvl <= 6 && !g_grpBase; ++lvl) {
             std::map<IL2Class*, std::vector<int> > g;
             for (size_t i = 0; i < kk.size(); ++i) {
@@ -1422,9 +1406,8 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
                 const GVec3& p0 = pp[e.second[0]];
                 for (size_t j = 0; j < e.second.size(); ++j) {
                     const GVec3& p = pp[e.second[j]];
-                    if (g_anchorFound || haveSelf) {
-                        const GVec3& ap = g_anchorFound ? g_anchorP : selfPos;
-                        float dx = p.x - ap.x, dy = p.y - ap.y, dz = p.z - ap.z;
+                    if (haveSelf) {
+                        float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
                         if (sqrtf(dx * dx + dy * dy + dz * dz) < anchorLim) anchor = true;
                     }
                     float sx = p.x - p0.x, szd = p.z - p0.z;
@@ -1459,13 +1442,12 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         auto it = g_grpMemo.find(k);
         if (it == g_grpMemo.end()) {
             mem = (cls_up(k, g_grpLvl) == g_grpBase) ? 1 : 0;
-            // FIX (classic G0): logic objects ARE the family -- no Component gate.
-            // tr_of() below returns null (skip) when no transform can be read.
+            if (mem && K_comp && !is_component(k)) mem = 0;   // no Transform => would crash
             g_grpMemo[k] = (unsigned char)mem;
         } else mem = it->second;
         if (!mem) continue;
         if (creep_name(cname(k))) continue;   // FIX (ESP): no boxes/lines on creeps
-        IL2Obj* tr = tr_of((IL2Obj*)o, k);
+        IL2Obj* tr = il2_call(M_getTr, o, nullptr);
         if (!tr) continue;
         GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
         if (p.x == 0 && p.y == 0 && p.z == 0) continue;
@@ -1477,11 +1459,10 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (sqrtf(ex2 * ex2 + ez2 * ez2) < tolSelf) { dup = true; break; }
         }
         if (dup) continue;
-        if (g_anchorFound || haveSelf) {
-            const GVec3& ap = g_anchorFound ? g_anchorP : selfPos;
-            float dx = p.x - ap.x, dy = p.y - ap.y, dz = p.z - ap.z;
+        if (haveSelf) {
+            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
             float d = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (d < tolSelf) continue;                 // that is us (screen-center anchor)
+            if (d < tolSelf) continue;                 // that is us
             if (d > maxD) continue;                    // other side of the map
         }
         seen.push_back(p);
@@ -1504,7 +1485,6 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
                 g.vis = true; g_visCount++;
             }
         }
-        g.srcTr = tr;   // magnet live-read anchor
         out.push_back(g);
         added++;
     }
@@ -1598,6 +1578,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     if (!k) return 0;
     g_rendSMin = 9.f; g_rendSMax = 0.f; g_rendNames.clear();
     size_t outStartR = out.size();
+    std::vector<int> clOfSeen;   // seen-cluster index -> index into out
     int c = 0;
     IL2Obj* a = find_all(type_of(k), &c);
     if (c <= 0) return 0;
@@ -1626,12 +1607,21 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
             if (fabsf(dy) > nearY) continue;                              // sky / background props
         }
-        bool dup = false;
+        int dupIdx = -1;
         for (size_t s = 0; s < seen.size(); ++s) {
             float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
-            if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
+            if (sqrtf(ex * ex + ez * ez) < tolSelf) { dupIdx = (int)s; break; }
         }
-        if (dup) continue;
+        if (dupIdx >= 0) {
+            // FIX (step1 creeps): count every part landing in this cluster.
+            // Heroes are built from MANY skinned parts; creeps/minions from
+            // 1-2. Post-loop filter keeps only clusters with parts >= 4.
+            if (dupIdx < (int)clOfSeen.size()) {
+                int oi = clOfSeen[dupIdx];
+                if (oi >= 0 && oi < (int)out.size()) out[oi].parts++;
+            }
+            continue;
+        }
         // FIX (lag+delay): the two-invoke GameObject-name read, the movement
         // bookkeeping and the scale probe now run ONLY for parts that survive
         // the cheap distance/dedup filters -- most of the 400 raw parts are
@@ -1695,12 +1685,20 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             }
         }
         g.srcTr = tr;   // FIX (magnet): live-read anchor for per-draw reprojection
+        clOfSeen.push_back((int)out.size());
         out.push_back(g);
         added++;
-        // no early break: scene-order first-14 was biased to lane clutter
+        if (added >= 14) break;   // FIX (classic): 10 heroes + margin, stop early
     }
     (void)outStartR;   // scale-band REMOVED (see field note): heroes must never
                        // be filtered by a guessed band; probe/med stay in diag
+    {   // FIX (step1 creeps): drop clusters built from <4 parts (creeps/minions)
+        size_t w = outStartR;
+        for (size_t i = outStartR; i < out.size(); ++i)
+            if (out[i].parts >= 4) out[w++] = out[i];
+        added = (int)(w - outStartR);
+        out.resize(w);
+    }
     if (added > 0) {
         char b[200]; snprintf(b, sizeof(b), "R%d/%d s%.2f-%.2f med%.2f [%s]", added, c, g_rendSMin > g_rendSMax ? 0.f : g_rendSMin, g_rendSMax, g_bandMed, g_rendNames.c_str());
         g_unitDiag = b;
@@ -1927,14 +1925,11 @@ static void gm_frame(void) {
         // throttled to 1-in-5 scans, so it can no longer stall the frame.
         // Renderer takes haveSelf=false (selfTr is only "nearest candidate to
         // camera"); self is removed centrally below, by screen-center.
-        // FIX (classic): hero-FAMILY path first (now that logic objects are in
-        // the sample and the anchor is screen-center). Renderer is fallback --
-        // it boxes minions/creeps too, which is what the screenshot showed.
-        { static int s_grp = 0; if ((++s_grp % 3) == 0 && haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh); }
-        if (nG == 0) nR = renderer_units(cam, sp, false, out, sw, sh);
+        if (nG == 0) nR = renderer_units(cam, sp, false, out, sw, sh);   // device-proven path first
         if (nG == 0 && nR == 0) nR = field_units(cam, sp, haveSp, out, sw, sh);
         if (nG == 0 && nR == 0) nR = named_units(cam, selfTr, out, sw, sh);
         if (nG == 0 && nR == 0) nR = view_units(cam, sp, haveSp, out, sw, sh);
+        if (nG == 0 && nR == 0) { static int s_grp = 0; if ((++s_grp % 5) == 0 && haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh); }
         if (nG == 0 && nR == 0) nR = moving_units(cam, sp, haveSp, out, sw, sh);
         ex = nG + nR;
         } else {
