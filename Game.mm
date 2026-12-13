@@ -137,6 +137,7 @@ static double g_candSince = 0;
 static int g_moveCount = 0;
 static double g_lastMoveTime = 0;
 static double g_lastVisTime = 0;
+static bool g_battleCam = false;   // set in gm_frame: battle camera sits high (|camY|>=8)
 static bool ci(const std::string& s, const char* t);   // fwd for battle_now below
 
 // FIX (glitch): "in battle" = units seen on screen within the last 15s. All
@@ -153,7 +154,10 @@ static bool battle_now(void) {
         if (ci(s, "battle") || ci(s, "match") || ci(s, "arena") ||
             ci(s, "gameplay") || ci(s, "inbattle")) return true;
     }
-    return g_lastVisTime > 0 && (CFAbsoluteTimeGetCurrent() - g_lastVisTime) < 15.0;
+    // FIX (poster flash): unknown scene name must NOT fall open on the vis
+    // test -- lobby showroom models are "visible" too. Require the high
+    // battle camera as well, so the first seconds on the poster stay clean.
+    return g_battleCam && g_lastVisTime > 0 && (CFAbsoluteTimeGetCurrent() - g_lastVisTime) < 15.0;
 }
 static std::map<void*, GVec3> g_lastPos;
 static std::map<void*, float> g_moveAccum;
@@ -731,6 +735,7 @@ static std::string rd_name(uintptr_t str) {
 struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hnx, hny, fnx, fny; };
 static std::vector<GHero> g_heroes;
 static GVec3 g_campos;
+static IL2Obj* g_camObj = nullptr;   // FIX (magnet): cached battle camera for per-draw reprojection
 static GQuat g_camrot;
 static float g_camfov = 90;
 static bool g_camok = false;
@@ -1361,6 +1366,8 @@ static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
             if (p.x == 0 && p.y == 0 && p.z == 0) continue;
             if (creep_name(go_name(o)) || creep_name(cname(a ? P_objcls(o) : nullptr))) continue;   // FIX (ESP): no creeps
+            if (M_getScale) { GVec3 sc2 = bx_vec(il2_call(M_getScale, tr, nullptr));
+                if (sc2.y > 0.01f && sc2.y < 99.f && (sc2.y < 0.85f || sc2.y > 1.9f)) continue; }   // FIX: scale gate
             if (haveSelf) {
                 float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
                 if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;      // us
@@ -1467,11 +1474,15 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             g_rendPos[(void*)o] = p;
             if (g_rendMoved[(void*)o] < (g_cmUnits ? 30.f : 0.3f)) continue;
         }
-        if (M_getScale) {   // scale probe for the diag line (creep-size tell)
+        if (M_getScale) {   // scale probe + gate (creep-size tell)
             GVec3 sc = bx_vec(il2_call(M_getScale, tr, nullptr));
             if (sc.y > 0.01f && sc.y < 99.f) {
                 if (sc.y < g_rendSMin) g_rendSMin = sc.y;
                 if (sc.y > g_rendSMax) g_rendSMax = sc.y;
+                // FIX (training): heroes ride at ~1.0 scale. Small creeps sit
+                // below 0.85, lord/turtle-class monsters above 1.9 -- neither
+                // gets a box. Diag "sMIN-MAX" confirms the real ranges.
+                if (sc.y < 0.85f || sc.y > 1.9f) continue;
             }
         }
         seen.push_back(p);
@@ -1544,6 +1555,7 @@ static void gm_frame(void) {
         IL2Array* a = (IL2Array*)il2_call(M_camAll, nullptr, nullptr);
         if (il2_len(a) > 0) cam = il2_at(a, 0);
     }
+    g_camObj = cam;
     IL2Obj* ctr = (cam && M_getTr) ? il2_call(M_getTr, cam, nullptr) : nullptr;
     if (ctr) {
         g_campos = bx_vec(M_getPos ? il2_call(M_getPos, ctr, nullptr) : nullptr);
@@ -1592,10 +1604,12 @@ static void gm_frame(void) {
 
     // unit auto-detect: bird-view camera sits high in cm-space (>50) vs metres (~15-25)
     g_cmUnits = fabsf(g_campos.y) > 50.f;
+    g_battleCam = fabsf(g_campos.y) >= 8.f;   // splash cam y~1, lobby low, battle high
 
-    // FIX (glitch): refresh the active scene name ~1x/sec for the battle gate.
+    // FIX (glitch): refresh the active scene name ~1x/sec for the battle gate;
+    // every frame while still unknown (kills the poster-flash window).
     {   static int s_scn = 0;
-        if ((++s_scn % 30) == 0 && M_getScene && M_sceneName) {
+        if (((++s_scn % 30) == 0 || g_sceneName == "-" || g_sceneName.empty()) && M_getScene && M_sceneName) {
             IL2Obj* sc = il2_call(M_getScene, nullptr, nullptr);
             if (sc) { IL2Obj* sn = il2_call(M_sceneName, sc, nullptr);
                       if (sn) { std::string nm = rd_name((uintptr_t)sn); if (!nm.empty()) g_sceneName = nm; } }
@@ -1688,7 +1702,7 @@ static void gm_frame(void) {
         // runs every 3rd frame; between scans cached units are reused and
         // re-merged, so tracking continues at 30Hz while scan cost drops ~3x.
         static int s_scanTick = 0;
-        bool doScan = (++s_scanTick % 3 == 0) || g_stratHeroes.empty();
+        bool doScan = (++s_scanTick % 2 == 0) || g_stratHeroes.empty();
         std::vector<GVec3> baseFeet;
         for (auto& hh : out) baseFeet.push_back(hh.feet);
         if (doScan) {
@@ -1815,6 +1829,20 @@ static void gm_frame(void) {
         if (best) {
             GQuat q;
             if (look_quat(g_campos, best->head, q) && M_setRot) {
+                // FIX (joystick spin): slerp toward the target instead of an
+                // instant snap -- the snap was rotating the whole screen while
+                // the joystick was being pushed. Factor from the Aim menu.
+                float sm = preff("TIFFANY_aim_smooth", 0.35f);
+                if (sm < 0.05f) sm = 0.05f; if (sm > 1.f) sm = 1.f;
+                float dot = g_camrot.x*q.x + g_camrot.y*q.y + g_camrot.z*q.z + g_camrot.w*q.w;
+                float sgn = dot < 0.f ? -1.f : 1.f;
+                GQuat r;
+                r.x = g_camrot.x + (sgn*q.x - g_camrot.x) * sm;
+                r.y = g_camrot.y + (sgn*q.y - g_camrot.y) * sm;
+                r.z = g_camrot.z + (sgn*q.z - g_camrot.z) * sm;
+                r.w = g_camrot.w + (sgn*q.w - g_camrot.w) * sm;
+                float rl = sqrtf(r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w);
+                if (rl > 1e-6f) { r.x/=rl; r.y/=rl; r.z/=rl; r.w/=rl; q = r; }
                 void* a[1] = { &q };
                 il2_call(M_setRot, ctr, a);
             }
@@ -1827,10 +1855,10 @@ static void gm_frame(void) {
 static void gm_tick_main(void) {
     if (![NSThread isMainThread]) return;
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
-    // FIX (lag): full frame logic at 20Hz instead of 60. Drone/ESP stay smooth
-    // enough for a MOBA; the heavy FindObjectsOfType scans cut 3x outright.
+    // FIX (lag): full frame logic at 30Hz instead of 60 (reprojection in
+    // drawRect keeps boxes glued between scans, so 30Hz logic feels smooth).
     static int s_fr = 0;
-    if ((++s_fr % 3) != 0) return;
+    if ((++s_fr & 1) == 0) return;
     if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
 
     // 1) initialize the engine (il2cpp + UnityEngine + Camera). Drone works after this.
@@ -2050,6 +2078,19 @@ static double g_touchT0 = 0;
     CGFloat W = rect.size.width, H = rect.size.height;
     std::vector<CGPoint> drawn;
     for (auto& g : g_heroes) {
+        // FIX (magnet): re-project world feet/head EVERY draw with the live
+        // camera. Scan-time screen coords froze while the camera moved, so
+        // boxes trailed behind models ("laggy, not stuck"). World positions
+        // come from the scan; screen positions are always fresh now.
+        if (g_camObj) {
+            float fnx2, fny2, hnx2, hny2;
+            bool okf2 = project_pt(g_camObj, g.feet, fnx2, fny2, (int)(W * g_scale), (int)(H * g_scale));
+            bool okh2 = project_pt(g_camObj, g.head, hnx2, hny2, (int)(W * g_scale), (int)(H * g_scale));
+            if (okf2 && okh2) {
+                g.fnx = fnx2; g.fny = fny2; g.hnx = hnx2; g.hny = hny2;
+                g.vis = (fnx2 > -0.15f && fnx2 < 1.15f && fny2 > -0.15f && fny2 < 1.15f);
+            } else g.vis = false;
+        }
         if (!g.vis) continue;
         CGFloat x1 = g.hnx * W, y1 = g.hny * H;
         CGFloat x2 = g.fnx * W, y2 = g.fny * H;
