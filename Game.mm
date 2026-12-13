@@ -509,11 +509,24 @@ static void il2_init(void) {
     M_camSetFov = P_meth(K_cam, "set_fieldOfView", 1);
     M_camW2VP   = P_meth(K_cam, "WorldToViewportPoint", 1);
     M_camPix    = P_meth(K_cam, "get_pixelRect", 0);
-    {   IL2Class* K_sm = P_cls(g_core, "UnityEngine.SceneManagement", "SceneManager");
-        IL2Class* K_sc = P_cls(g_core, "UnityEngine.SceneManagement", "Scene");
+    {   // FIX (scn:-): SceneManager does not live in CoreModule on this build --
+        // search EVERY assembly image for the class (screenshot showed scn:-).
+        IL2Class* K_sm = nullptr; IL2Class* K_sc = nullptr;
+        size_t na = 0; const void** asms2 = P_asm ? P_asm(g_domain, &na) : nullptr;
+        for (size_t i = 0; asms2 && i < na; ++i) {
+            IL2Image* im = P_img(asms2[i]); if (!im) continue;
+            if (!K_sm) K_sm = P_cls(im, "UnityEngine.SceneManagement", "SceneManager");
+            if (!K_sc) K_sc = P_cls(im, "UnityEngine.SceneManagement", "Scene");
+            if (K_sm && K_sc) break;
+        }
         M_getScene   = K_sm ? P_meth(K_sm, "get_activeScene", 0) : nullptr;
         M_sceneName  = K_sc ? P_meth(K_sc, "get_name", 0) : nullptr;
         dlog("scene: mgr=%d scn=%d", M_getScene ? 1 : 0, M_sceneName ? 1 : 0);
+        if (M_getScene && M_sceneName) {   // seed immediately (no poster window)
+            IL2Obj* sc0 = il2_call(M_getScene, nullptr, nullptr);
+            if (sc0) { IL2Obj* sn0 = il2_call(M_sceneName, sc0, nullptr);
+                       if (sn0) { std::string nm0 = rd_name((uintptr_t)sn0); if (!nm0.empty()) g_sceneName = nm0; } }
+        }
     }
     M_find      = P_meth(K_obj, "FindObjectsOfType", 1);
     M_findBy    = P_meth(K_obj, "FindObjectsByType", 2);
@@ -732,7 +745,8 @@ static std::string rd_name(uintptr_t str) {
     return s;
 }
 
-struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hnx, hny, fnx, fny; };
+struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hnx, hny, fnx, fny;
+               IL2Obj* srcTr = nullptr; };
 static std::vector<GHero> g_heroes;
 static GVec3 g_campos;
 static IL2Obj* g_camObj = nullptr;   // FIX (magnet): cached battle camera for per-draw reprojection
@@ -986,6 +1000,7 @@ static int named_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int
         if (!tr) continue;
         GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
         if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        if (creep_name(go_name(o))) continue;   // FIX: no jungle creeps via named path
         GHero g;
         g.feet = p;
         g.head = GVec3{ p.x, p.y + heroH, p.z };
@@ -1042,6 +1057,17 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (!tr) continue;
             GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
             if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+            if (creep_name(go_name(o))) continue;   // FIX: jungle creeps have hp too
+            {   // movement gate (shared with renderer maps are keyed by object;
+                // field objects are logic objects -- own map, same rule)
+                static std::map<void*, GVec3> s_fPos; static std::map<void*, float> s_fMov;
+                auto itm = s_fPos.find((void*)o); float mv = 0.f;
+                if (itm != s_fPos.end()) { float a=p.x-itm->second.x, b=p.y-itm->second.y, c=p.z-itm->second.z; mv = sqrtf(a*a+b*b+c*c); }
+                float tel = g_cmUnits ? 5000.f : 50.f;
+                if (mv > 0.0001f && mv < tel) s_fMov[(void*)o] += mv;
+                s_fPos[(void*)o] = p;
+                if (s_fMov[(void*)o] < (g_cmUnits ? 30.f : 0.3f)) continue;
+            }
             if (haveSelf) {
                 float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
                 if (sqrtf(dx * dx + dy * dy + dz * dz) < selfTol) continue;   // us
@@ -1072,6 +1098,7 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
                     g.vis = true; g_visCount++;
                 }
             }
+            g.srcTr = tr;   // FIX (magnet): live-read anchor
             out.push_back(g);
             added++;
         }
@@ -1298,6 +1325,7 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         if (!tr) continue;
         GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
         if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        if (creep_name(go_name(o))) continue;   // FIX: no jungle creeps via group path
         if (fabsf(p.x) > 1.0e6f || fabsf(p.y) > 1.0e6f || fabsf(p.z) > 1.0e6f) continue;
         bool dup = false;
         for (size_t s = 0; s < seen.size(); ++s) {
@@ -1366,8 +1394,7 @@ static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
             if (p.x == 0 && p.y == 0 && p.z == 0) continue;
             if (creep_name(go_name(o)) || creep_name(cname(a ? P_objcls(o) : nullptr))) continue;   // FIX (ESP): no creeps
-            if (M_getScale) { GVec3 sc2 = bx_vec(il2_call(M_getScale, tr, nullptr));
-                if (sc2.y > 0.01f && sc2.y < 99.f && (sc2.y < 0.85f || sc2.y > 1.9f)) continue; }   // FIX: scale gate
+            // scale gate removed (see renderer note): probe-only.
             if (haveSelf) {
                 float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
                 if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;      // us
@@ -1479,10 +1506,10 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             if (sc.y > 0.01f && sc.y < 99.f) {
                 if (sc.y < g_rendSMin) g_rendSMin = sc.y;
                 if (sc.y > g_rendSMax) g_rendSMax = sc.y;
-                // FIX (training): heroes ride at ~1.0 scale. Small creeps sit
-                // below 0.85, lord/turtle-class monsters above 1.9 -- neither
-                // gets a box. Diag "sMIN-MAX" confirms the real ranges.
-                if (sc.y < 0.85f || sc.y > 1.9f) continue;
+                // NOTE: scale GATE removed -- on device it zeroed the renderer
+                // path (diag R0) because hero/humanoid scales in this build sit
+                // outside the guessed band. Probe stays: diag sMIN-MAX shows the
+                // true ranges, and the creep filter is name+movement based.
             }
         }
         seen.push_back(p);
@@ -1505,6 +1532,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
                 g.vis = true; g_visCount++;
             }
         }
+        g.srcTr = tr;   // FIX (magnet): live-read anchor for per-draw reprojection
         out.push_back(g);
         added++;
     }
@@ -1612,7 +1640,14 @@ static void gm_frame(void) {
         if (((++s_scn % 30) == 0 || g_sceneName == "-" || g_sceneName.empty()) && M_getScene && M_sceneName) {
             IL2Obj* sc = il2_call(M_getScene, nullptr, nullptr);
             if (sc) { IL2Obj* sn = il2_call(M_sceneName, sc, nullptr);
-                      if (sn) { std::string nm = rd_name((uintptr_t)sn); if (!nm.empty()) g_sceneName = nm; } }
+                      if (sn) { std::string nm = rd_name((uintptr_t)sn);
+                                if (!nm.empty() && nm != g_sceneName) {
+                                    g_sceneName = nm;
+                                    // FIX (magnet safety): cached Transform anchors
+                                    // die with the old scene -- drop every cache.
+                                    g_heroes.clear(); g_stratHeroes.clear();
+                                    g_rendPos.clear(); g_rendMoved.clear();
+                                } } }
         }
     }
 
@@ -1676,7 +1711,12 @@ static void gm_frame(void) {
                 }
             }
         }
-        out.push_back(g);
+        // FIX (garbage boxes): candidate-loop units are NO LONGER pushed to the
+        // draw list. On device the cycling candidate was a singleton SDK class
+        // (SDKAgora n=1 in the screenshot) whose position coincided with jungle
+        // creeps -- boxes on creeps, boxes in the lobby. The loop still runs
+        // for self-anchor/movement stats; only strategy units get drawn.
+        (void)g;
     }
 
     if (g_moveCount > 0) g_lastMoveTime = CFAbsoluteTimeGetCurrent();
@@ -1702,7 +1742,8 @@ static void gm_frame(void) {
         // runs every 3rd frame; between scans cached units are reused and
         // re-merged, so tracking continues at 30Hz while scan cost drops ~3x.
         static int s_scanTick = 0;
-        bool doScan = (++s_scanTick % 2 == 0) || g_stratHeroes.empty();
+        bool doScan = true;   // FIX (magnet): scan every frame-logic tick (30Hz);
+        (void)s_scanTick;     // live per-draw reads (srcTr) keep boxes glued
         std::vector<GVec3> baseFeet;
         for (auto& hh : out) baseFeet.push_back(hh.feet);
         if (doScan) {
@@ -1713,8 +1754,8 @@ static void gm_frame(void) {
         // throttled to 1-in-5 scans, so it can no longer stall the frame.
         // Renderer takes haveSelf=false (selfTr is only "nearest candidate to
         // camera"); self is removed centrally below, by screen-center.
-        if (nG == 0) nR = field_units(cam, sp, haveSp, out, sw, sh);
-        if (nG == 0 && nR == 0) nR = renderer_units(cam, sp, false, out, sw, sh);
+        if (nG == 0) nR = renderer_units(cam, sp, false, out, sw, sh);   // device-proven path first
+        if (nG == 0 && nR == 0) nR = field_units(cam, sp, haveSp, out, sw, sh);
         if (nG == 0 && nR == 0) nR = named_units(cam, selfTr, out, sw, sh);
         if (nG == 0 && nR == 0) nR = view_units(cam, sp, haveSp, out, sw, sh);
         if (nG == 0 && nR == 0) { static int s_grp = 0; if ((++s_grp % 5) == 0 && haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh); }
@@ -1832,9 +1873,14 @@ static void gm_frame(void) {
                 // FIX (joystick spin): slerp toward the target instead of an
                 // instant snap -- the snap was rotating the whole screen while
                 // the joystick was being pushed. Factor from the Aim menu.
-                float sm = preff("TIFFANY_aim_smooth", 0.35f);
-                if (sm < 0.05f) sm = 0.05f; if (sm > 1.f) sm = 1.f;
+                float sm = preff("TIFFANY_aim_smooth", 0.12f);
+                if (sm < 0.02f) sm = 0.02f; if (sm > 1.f) sm = 1.f;
                 float dot = g_camrot.x*q.x + g_camrot.y*q.y + g_camrot.z*q.z + g_camrot.w*q.w;
+                // FIX (joystick spin): cap per-frame rotation to ~2 degrees so
+                // the camera can never whirl while the joystick is pushed.
+                { float ad = fabsf(dot); if (ad > 1.f) ad = 1.f;
+                  float ang = 2.f * acosf(ad);
+                  if (ang > 0.035f) { float cap = 0.035f / ang; if (sm > cap) sm = cap; } }
                 float sgn = dot < 0.f ? -1.f : 1.f;
                 GQuat r;
                 r.x = g_camrot.x + (sgn*q.x - g_camrot.x) * sm;
@@ -2082,6 +2128,16 @@ static double g_touchT0 = 0;
         // camera. Scan-time screen coords froze while the camera moved, so
         // boxes trailed behind models ("laggy, not stuck"). World positions
         // come from the scan; screen positions are always fresh now.
+        if (g.srcTr && M_getPos) {   // FIX (magnet): live position per draw --
+            GVec3 live = bx_vec(il2_call(M_getPos, g.srcTr, nullptr));   // box glued to the moving model
+            if (!(live.x == 0 && live.y == 0 && live.z == 0)) {
+                g.feet = live;
+                float hh2 = g_cmUnits ? 180.f : 1.8f;
+                g.head = GVec3{ live.x, live.y + hh2, live.z };
+                float dxl = live.x - g_campos.x, dyl = live.y - g_campos.y, dzl = live.z - g_campos.z;
+                g.dist = sqrtf(dxl*dxl + dyl*dyl + dzl*dzl) / (g_cmUnits ? 100.f : 1.f);
+            }
+        }
         if (g_camObj) {
             float fnx2, fny2, hnx2, hny2;
             bool okf2 = project_pt(g_camObj, g.feet, fnx2, fny2, (int)(W * g_scale), (int)(H * g_scale));
