@@ -338,6 +338,7 @@ static bool junk_name(const std::string& nm) {
 }
 
 static std::string rd_name(uintptr_t str);   // fwd: defined in the frame section below
+static std::string go_name(IL2Obj* comp);    // fwd: defined just below monster_obj()
 
 // FIX (ESP): creeps/minions must never get boxes. Class names and (for the
 // renderer/view paths) GameObject names carry the tell: creep, minion,
