@@ -1089,6 +1089,8 @@ static int named_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int
     return added;
 }
 
+static float g_bandMed = 0.f;   // hero scale median (diag); declared before scale_band_filter
+
 // FIX (creeps by size): heroes all ride at ONE model scale; lane creeps sit
 // below it, lord/turtle-class monsters above it. Measure the median scale of
 // everything this scan found and keep only the hero band around it -- no
@@ -1564,7 +1566,6 @@ static std::map<void*, GVec3> g_rendPos;
 static std::map<void*, float> g_rendMoved;
 static float g_rendSMin = 9.f, g_rendSMax = 0.f;   // scale probe (logged in diag)
 static std::string g_rendNames;                    // accepted GameObject names (diag)
-static float g_bandMed = 0.f;                      // hero scale median (diag)
 
 // Strategy 5: RENDERERS. An enemy hero cannot be drawn on screen without a skinned mesh,
 // so every hero model in the scene is found through SkinnedMeshRenderer instances.
@@ -2218,7 +2219,9 @@ static double g_touchT0 = 0;
         NSDictionary* atb = @{ NSFontAttributeName: bf,
                                NSForegroundColorAttributeName: [UIColor colorWithRed:0.6f green:1.f blue:0.6f alpha:1.f] };
 
-        const char* cn = (g_cands.empty() || g_candIdx >= (int)g_cands.size()) ? "-" : cname(g_cands[g_candIdx]).c_str();
+        static std::string cnStr;   // FIX: was dangling .c_str() on a temporary
+        cnStr = (g_cands.empty() || g_candIdx >= (int)g_cands.size()) ? std::string("-") : cname(g_cands[g_candIdx]);
+        const char* cn = cnStr.c_str();
         int cn2 = (g_candIdx < (int)g_cands.size()) ? g_candCount[g_candIdx] : 0;
         NSString* l1 = [NSString stringWithFormat:@"%s [%d/%zu]", cn, g_cands.empty() ? 0 : g_candIdx + 1, g_cands.size()];
         NSString* l2 = [NSString stringWithFormat:@"n=%d  HOLD=NEXT", cn2];
