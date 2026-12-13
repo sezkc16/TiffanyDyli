@@ -842,6 +842,8 @@ static bool w2s(const GVec3& p, int w, int h, float& ox, float& oy) {
 }
 
 // primary projection: game's own WorldToViewportPoint -> normalized 0..1, top-left origin
+// Falls through to the local w2s on ANY doubt (null return, non-finite, insane coords),
+// so one bad il2cpp read costs a frame of accuracy, never a missing box.
 static bool project_pt(IL2Obj* cam, const GVec3& p, float& nx, float& ny, int sw, int sh) {
     if (M_camW2VP && cam) {
         GVec3 arg = p;
@@ -849,14 +851,108 @@ static bool project_pt(IL2Obj* cam, const GVec3& p, float& nx, float& ny, int sw
         IL2Obj* r = il2_call(M_camW2VP, cam, a);
         if (r) {
             GVec3 v{ 0, 0, 0 };
-            g_rd((uintptr_t)r + 0x10, &v, sizeof(v));
-            if (v.z > 0.05f) { nx = v.x; ny = 1.f - v.y; return true; }
-            return false;
+            if (g_rd((uintptr_t)r + 0x10, &v, sizeof(v)) &&
+                std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
+                v.z > 0.05f && fabsf(v.x) < 8.f && fabsf(v.y) < 8.f) {
+                nx = v.x; ny = 1.f - v.y;
+                return true;
+            }
         }
     }
     float ox, oy;
     if (w2s(p, sw, sh, ox, oy)) { nx = ox / (float)sw; ny = oy / (float)sh; return true; }
     return false;
+}
+
+// ---------------- stability layer ----------------
+// Three separate things made the overlay jump on device:
+//   1) a head that crossed the near plane killed the whole box  -> rebuild it from distance
+//   2) W2VP was sampled fresh per draw with no history           -> per-identity EMA
+//   3) duplicate boxes were culled by SCREEN DISTANCE            -> dedupe by identity
+//   4) the cm/m scale flipped mid-frame at camY 50              -> sticky 1 Hz with hysteresis
+
+// normalized screen height of a 2.2 m model at distMetres, from the live fov
+static float head_norm_height(float distMetres) {
+    float d = distMetres < 0.6f ? 0.6f : distMetres;
+    float th = tanf(g_camfov * 3.14159265f / 180.f * 0.5f);
+    if (!(th > 1e-3f)) th = 1e-3f;
+    float h = 2.2f / (d * 2.f * th);
+    return h > 1.2f ? 1.2f : h;
+}
+
+static void project_hero(IL2Obj* cam, GHero& g, int sw, int sh) {
+    float fnx = 0, fny = 0, hnx = 0, hny = 0;
+    const bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
+    if (!okf) return;
+    bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
+    if (okh && !(std::isfinite(hnx) && std::isfinite(hny))) okh = false;
+
+    g.fnx = fnx; g.fny = fny;
+    g_infrontCount++;
+
+    if (!okh) {                       // head behind the near plane: derive it, keep the box
+        hnx = fnx;
+        hny = fny - head_norm_height(g.dist);
+    }
+    g.hnx = hnx; g.hny = hny;
+
+    const float body = fny - hny;
+    if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f &&
+        body > 1e-4f && body < 1.5f) {
+        g.vis = true; g_visCount++;
+    }
+}
+
+// cm vs m: decided once per second with hysteresis, never mid-frame.
+// The old hard test at camY 50 flipped 180cm->1.8m and /100->/1 on the same read,
+// which resized every box and every distance readout at once.
+static void units_scale_tick(void) {
+    static double last = 0;
+    const double now = CFAbsoluteTimeGetCurrent();
+    if (now - last < 1.0) return;
+    last = now;
+    const float y = fabsf(g_campos.y);
+    if (g_cmUnits) { if (y > 0.f && y < 30.f)  g_cmUnits = false; }
+    else           { if (y > 75.f)             g_cmUnits = true;  }
+}
+
+// ---- per-identity screen stabiliser ----
+// The draw path re-projects every hero every frame with a live W2VP call, so raw read
+// noise lands directly on the box. One EMA per object identity, pruned by age.
+// Dedupe is by identity too: the old screen-distance test dropped whichever of two
+// adjacent enemies happened to sort later, which is why boxes blinked in teamfights.
+struct SSmooth { float fnx, fny, hnx, hny; double seen; };
+static std::map<uintptr_t, SSmooth> g_ssm;
+static double g_ssmPrune = 0;
+
+static uintptr_t hero_key(const GHero& g) {
+    return (uintptr_t)(g.srcObj ? g.srcObj : g.srcTr);
+}
+
+static void smooth_screen(uintptr_t key, float& fnx, float& fny, float& hnx, float& hny) {
+    if (!key) return;
+    const double now = CFAbsoluteTimeGetCurrent();
+    auto it = g_ssm.find(key);
+    if (it == g_ssm.end()) {
+        g_ssm[key] = SSmooth{ fnx, fny, hnx, hny, now };
+    } else {
+        const float k = 0.5f;                 // lower = smoother, higher = snappier
+        it->second.fnx += (fnx - it->second.fnx) * k;
+        it->second.fny += (fny - it->second.fny) * k;
+        it->second.hnx += (hnx - it->second.hnx) * k;
+        it->second.hny += (hny - it->second.hny) * k;
+        it->second.seen = now;
+        fnx = it->second.fnx; fny = it->second.fny;
+        hnx = it->second.hnx; hny = it->second.hny;
+    }
+    if (now - g_ssmPrune > 2.0) {
+        g_ssmPrune = now;
+        for (auto i = g_ssm.begin(); i != g_ssm.end(); ) {
+            if (now - i->second.seen > 2.0) i = g_ssm.erase(i);
+            else ++i;
+        }
+        while (g_ssm.size() > 128) g_ssm.erase(g_ssm.begin());
+    }
 }
 
 // ESP: enemy units from our own hero's transform chain. Nothing is kept between frames
@@ -959,16 +1055,7 @@ static int extra_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int
                 float dx = ps[i].x - g_campos.x, dy = ps[i].y - g_campos.y, dz = ps[i].z - g_campos.z;
                 g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
                 g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-                float fnx, fny, hnx, hny;
-                bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-                bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-                if (okf) g_infrontCount++;
-                if (okf && okh) {
-                    g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                    if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
-                        g.vis = true; g_visCount++;
-                    }
-                }
+                project_hero(cam, g, sw, sh);
                 out.push_back(g);
             }
             g_unitUp = up;
@@ -1069,16 +1156,7 @@ static int named_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int
         float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
         g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
         g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-        float fnx, fny, hnx, hny;
-        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-        if (okf) g_infrontCount++;
-        if (okf && okh) {
-            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
-                g.vis = true; g_visCount++;
-            }
-        }
+        project_hero(cam, g, sw, sh);
         out.push_back(g);
         added++;
     }
@@ -1212,16 +1290,7 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
             g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
             g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-            float fnx, fny, hnx, hny;
-            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-            if (okf) g_infrontCount++;
-            if (okf && okh) {
-                g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
-                    g.vis = true; g_visCount++;
-                }
-            }
+            project_hero(cam, g, sw, sh);
             g.srcTr = tr;   // FIX (magnet): live-read anchor
             out.push_back(g);
             added++;
@@ -1308,16 +1377,7 @@ static int moving_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
         g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
         g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-        float fnx, fny, hnx, hny;
-        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-        if (okf) g_infrontCount++;
-        if (okf && okh) {
-            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
-                g.vis = true; g_visCount++;
-            }
-        }
+        project_hero(cam, g, sw, sh);
         out.push_back(g);
         added++;
     }
@@ -1475,16 +1535,7 @@ static int group_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
         g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
         g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-        float fnx, fny, hnx, hny;
-        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-        if (okf) g_infrontCount++;
-        if (okf && okh) {
-            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
-                g.vis = true; g_visCount++;
-            }
-        }
+        project_hero(cam, g, sw, sh);
         out.push_back(g);
         added++;
     }
@@ -1543,16 +1594,7 @@ static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
             g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
             g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-            float fnx, fny, hnx, hny;
-            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-            if (okf) g_infrontCount++;
-            if (okf && okh) {
-                g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-                if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
-                    g.vis = true; g_visCount++;
-                }
-            }
+            project_hero(cam, g, sw, sh);
             out.push_back(g);
             added++;
         }
@@ -1674,16 +1716,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
         g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
         g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
-        float fnx, fny, hnx, hny;
-        bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-        bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-        if (okf) g_infrontCount++;
-        if (okf && okh) {
-            g.fnx = fnx; g.fny = fny; g.hnx = hnx; g.hny = hny;
-            if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
-                g.vis = true; g_visCount++;
-            }
-        }
+        project_hero(cam, g, sw, sh);
         g.srcTr = tr;   // FIX (magnet): live-read anchor for per-draw reprojection
         clOfSeen.push_back((int)out.size());
         out.push_back(g);
@@ -1801,9 +1834,9 @@ static void gm_frame(void) {
         g_camok = false;
     }
 
-    // unit auto-detect: bird-view camera sits high in cm-space (>50) vs metres (~15-25)
-    g_cmUnits = fabsf(g_campos.y) > 50.f;
-    g_battleCam = fabsf(g_campos.y) >= 8.f;   // splash cam y~1, lobby low, battle high
+    // unit auto-detect: sticky, 1 Hz, with hysteresis (see units_scale_tick)
+    units_scale_tick();
+    g_battleCam = fabsf(g_campos.y) >= (g_cmUnits ? 800.f : 8.f);   // splash ~1, lobby low, battle high
 
     // FIX (glitch): refresh the active scene name ~1x/sec for the battle gate;
     // every frame while still unknown (kills the poster-flash window).
@@ -1870,18 +1903,7 @@ static void gm_frame(void) {
         if (g.dist < selfBest) { selfBest = g.dist; selfTr = tr; }   // nearest = our own hero
         g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
 
-        if (espOn && g_camok) {
-            float hnx, hny, fnx, fny;
-            bool okf = project_pt(cam, g.feet, fnx, fny, sw, sh);
-            bool okh = project_pt(cam, g.head, hnx, hny, sw, sh);
-            if (okf) g_infrontCount++;
-            if (okh && okf) {
-                g.hnx = hnx; g.hny = hny; g.fnx = fnx; g.fny = fny;
-                if (fnx > -0.15f && fnx < 1.15f && fny > -0.15f && fny < 1.15f) {
-                    g.vis = true; g_visCount++;
-                }
-            }
-        }
+        if (espOn && g_camok) project_hero(cam, g, sw, sh);
         // FIX (garbage boxes): candidate-loop units are NO LONGER pushed to the
         // draw list. On device the cycling candidate was a singleton SDK class
         // (SDKAgora n=1 in the screenshot) whose position coincided with jungle
@@ -1889,6 +1911,9 @@ static void gm_frame(void) {
         // for self-anchor/movement stats; only strategy units get drawn.
         (void)g;
     }
+
+    // bound the movement maps: object pointers churn every match and these only grow
+    if (g_lastPos.size() > 4096) { g_lastPos.clear(); g_moveAccum.clear(); }
 
     if (g_moveCount > 0) g_lastMoveTime = CFAbsoluteTimeGetCurrent();
 
@@ -1958,21 +1983,11 @@ static void gm_frame(void) {
             }
         }
 
-        // merge the duplicates (the same unit found by several strategies)
+        // duplicate boxes are folded at DRAW time by object identity (see hero_key).
+        // The old position-radius merge here (120 cm) culled a real enemy whenever
+        // any second unit stood within 1.2 m of it -- the "box disappears in a
+        // teamfight" report.
         if (ex > 0) {
-            std::vector<GHero> merged;
-            float mtol = g_cmUnits ? 120.f : 1.2f;
-            for (auto& hh : out) {
-                bool dup = false;
-                for (size_t m = 0; m < merged.size(); ++m) {
-                    float dx = merged[m].feet.x - hh.feet.x, dz = merged[m].feet.z - hh.feet.z;
-                    if (sqrtf(dx * dx + dz * dz) < mtol) { dup = true; break; }
-                }
-                if (!dup) merged.push_back(hh);
-                if (merged.size() >= 60) break;
-            }
-            out.swap(merged);
-            ex = (int)out.size();
             if (nG > 0) {
                 char b[80];
                 snprintf(b, sizeof(b), "G%d L%d %s", nG, g_grpLvl, g_grpName.c_str());
@@ -2296,7 +2311,7 @@ static double g_touchT0 = 0;
     bool ds  = pref("TIFFANY_esp_distance", true);
     bool ln  = pref("TIFFANY_esp_lines", true);
     CGFloat W = rect.size.width, H = rect.size.height;
-    std::vector<CGPoint> drawn;
+    std::vector<uintptr_t> drawn;
     for (auto& g : g_heroes) {
         // FIX (magnet): re-project world feet/head EVERY draw with the live
         // camera. Scan-time screen coords froze while the camera moved, so
@@ -2327,6 +2342,15 @@ static double g_touchT0 = 0;
             } else g.vis = false;
         }
         if (!g.vis) continue;
+        // one box per game object, and smooth that box's screen-space history
+        const uintptr_t key = hero_key(g);
+        if (key) {
+            bool seen = false;
+            for (auto d : drawn) if (d == key) { seen = true; break; }
+            if (seen) continue;
+            drawn.push_back(key);
+            smooth_screen(key, g.fnx, g.fny, g.hnx, g.hny);
+        }
         CGFloat x1 = g.hnx * W, y1 = g.hny * H;
         CGFloat x2 = g.fnx * W, y2 = g.fny * H;
         CGFloat bot = y2;   // feet point anchors the box (renderer origins sit mid-model)
@@ -2340,13 +2364,6 @@ static double g_touchT0 = 0;
         if (h > H * 0.5f) h = H * 0.5f;
         CGFloat top = bot - h;
         CGFloat cx = (x1 + x2) * 0.5f;
-        CGFloat cyc = (top + bot) * 0.5f;
-        // merge duplicate boxes for the same hero (class can have 2 objects per hero)
-        bool dup = false;
-        for (auto& p : drawn)
-            if (fabs(p.x - cx) < W * 0.035f && fabs(p.y - cyc) < H * 0.08f) { dup = true; break; }
-        if (dup) continue;
-        drawn.push_back(CGPointMake(cx, cyc));
         CGFloat w = MAX(h * 0.45f, 16.f);
         CGFloat lx = cx - w * 0.5f;
         if (box) {
