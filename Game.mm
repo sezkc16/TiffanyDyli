@@ -348,7 +348,26 @@ static bool creep_name(const std::string& s) {
            ci(s, "turtle") || ci(s, "lord") || ci(s, "jungle") ||
            ci(s, "monster") || ci(s, "crab") || ci(s, "golem") ||
            ci(s, "wolf") || ci(s, "wild") || ci(s, "scuttler") ||
-           ci(s, "animal") || ci(s, "beast");
+           ci(s, "animal") || ci(s, "beast") ||
+           // FIX (jungle boxes): MLBB neutral camps, named per creep not per class
+           ci(s, "litho") || ci(s, "wanderer") || ci(s, "fiend") ||
+           ci(s, "buff") || ci(s, "scorpion") || ci(s, "vespid") ||
+           ci(s, "wisp") || ci(s, "beetle") || ci(s, "spider") ||
+           ci(s, "horned") || ci(s, "serpent") || ci(s, "sting") ||
+           ci(s, "thorn") || ci(s, "ancient") || ci(s, "spawn") ||
+           ci(s, "statue") || ci(s, "totem") || ci(s, "crystal") ||
+           ci(s, "turret") || ci(s, "tower") ||
+           ci(s, "rock") || ci(s, "plant");
+}
+// one gate for every strategy: class name OR GameObject name says "not a hero"
+static bool monster_obj(IL2Obj* o) {
+    if (!o) return false;
+    if (P_objcls) {
+        IL2Class* k = P_objcls(o);
+        if (k && creep_name(cname(k))) return true;
+    }
+    std::string gn = go_name(o);
+    return !gn.empty() && creep_name(gn);
 }
 static std::string go_name(IL2Obj* comp) {
     if (!comp || !M_getGO || !M_objName) return "";
@@ -803,7 +822,7 @@ static std::string rd_name(uintptr_t str) {
     return s;
 }
 
-struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hnx, hny, fnx, fny;
+struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; bool hok = false; float hnx, hny, fnx, fny;
                IL2Obj* srcTr = nullptr;
                int parts = 1;   // renderer parts in this cluster (hero >> creep)
                IL2Obj* srcObj = nullptr; uintptr_t hpOff = 0, nameOff = 0; float hpMax = 0; };
@@ -921,7 +940,9 @@ static void units_scale_tick(void) {
 // noise lands directly on the box. One EMA per object identity, pruned by age.
 // Dedupe is by identity too: the old screen-distance test dropped whichever of two
 // adjacent enemies happened to sort later, which is why boxes blinked in teamfights.
-struct SSmooth { float fnx, fny, hnx, hny; double seen; };
+struct SSmooth { float fnx, fny, hnx, hny;      // smoothed live
+                 float gfnx, gfny, ghnx, ghny;  // last good, used by the hold
+                 double seen; };
 static std::map<uintptr_t, SSmooth> g_ssm;
 static double g_ssmPrune = 0;
 
@@ -934,14 +955,19 @@ static void smooth_screen(uintptr_t key, float& fnx, float& fny, float& hnx, flo
     const double now = CFAbsoluteTimeGetCurrent();
     auto it = g_ssm.find(key);
     if (it == g_ssm.end()) {
-        g_ssm[key] = SSmooth{ fnx, fny, hnx, hny, now };
+        g_ssm[key] = SSmooth{ fnx, fny, hnx, hny, fnx, fny, hnx, hny, now };
     } else {
-        const float k = 0.5f;                 // lower = smoother, higher = snappier
+        const float k = 0.8f;                 // lower = smoother, higher = snappier
+        // 0.5 lagged ~2 frames behind the model while strafing -- that reads as a
+        // box that "follows" instead of being glued. 0.8 keeps the jitter filter
+        // without the visible trail; the 300 ms hold below covers bad reads.
         it->second.fnx += (fnx - it->second.fnx) * k;
         it->second.fny += (fny - it->second.fny) * k;
         it->second.hnx += (hnx - it->second.hnx) * k;
         it->second.hny += (hny - it->second.hny) * k;
         it->second.seen = now;
+        it->second.gfnx = it->second.fnx; it->second.gfny = it->second.fny;
+        it->second.ghnx = it->second.hnx; it->second.ghny = it->second.hny;
         fnx = it->second.fnx; fny = it->second.fny;
         hnx = it->second.hnx; hny = it->second.hny;
     }
@@ -953,6 +979,19 @@ static void smooth_screen(uintptr_t key, float& fnx, float& fny, float& hnx, flo
         }
         while (g_ssm.size() > 128) g_ssm.erase(g_ssm.begin());
     }
+}
+
+// A single failed projection used to delete the box for that frame -- mid-fight,
+// right next to the target, that reads as the box blinking. Hold the last good
+// screen position for 300 ms instead.
+static bool screen_hold(uintptr_t key, float& fnx, float& fny, float& hnx, float& hny) {
+    if (!key) return false;
+    auto it = g_ssm.find(key);
+    if (it == g_ssm.end()) return false;
+    if (CFAbsoluteTimeGetCurrent() - it->second.seen > 0.30) return false;
+    fnx = it->second.gfnx; fny = it->second.gfny;
+    hnx = it->second.ghnx; hny = it->second.ghny;
+    return true;
 }
 
 // ESP: enemy units from our own hero's transform chain. Nothing is kept between frames
@@ -1727,8 +1766,13 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
                        // be filtered by a guessed band; probe/med stay in diag
     {   // FIX (step1 creeps): drop clusters built from <4 parts (creeps/minions)
         size_t w = outStartR;
-        for (size_t i = outStartR; i < out.size(); ++i)
-            if (out[i].parts >= 4) out[w++] = out[i];
+        for (size_t i = outStartR; i < out.size(); ++i) {
+            // a hero already on screen stays on screen: occlusion culls model parts
+            // and can drop the count below 4, which used to blink the box out in a
+            // close fight where the target is partly out of frame
+            const bool tracked = out[i].srcTr && g_ssm.count((uintptr_t)out[i].srcTr) > 0;
+            if (out[i].parts >= 4 || tracked) out[w++] = out[i];
+        }
         added = (int)(w - outStartR);
         out.resize(w);
     }
@@ -1956,7 +2000,18 @@ static void gm_frame(void) {
         if (nG == 0 && nR == 0) nR = view_units(cam, sp, haveSp, out, sw, sh);
         if (nG == 0 && nR == 0) { static int s_grp = 0; if ((++s_grp % 5) == 0 && haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh); }
         if (nG == 0 && nR == 0) nR = moving_units(cam, sp, haveSp, out, sw, sh);
+        // FIX (vanish): a scan that comes back empty used to clear the whole draw
+        // list for that frame. Reuse the last good set for up to 0.5 s -- measured
+        // from the last scan that actually found something, so a dead scan can't
+        // keep stale boxes alive forever.
+        static double s_lastReal = 0;
+        if (nG + nR > 0) s_lastReal = CFAbsoluteTimeGetCurrent();
         ex = nG + nR;
+        if (ex == 0 && !g_stratHeroes.empty() && s_lastReal > 0 &&
+            CFAbsoluteTimeGetCurrent() - s_lastReal < 0.5) {
+            out.insert(out.end(), g_stratHeroes.begin(), g_stratHeroes.end());
+            ex = (int)g_stratHeroes.size();
+        }
         } else {
             out.insert(out.end(), g_stratHeroes.begin(), g_stratHeroes.end());
             ex = (int)g_stratHeroes.size();
@@ -2016,19 +2071,36 @@ static void gm_frame(void) {
                 keep.push_back(hh);
             }
             {   // FIX (self-box): the camera is glued to OUR hero in this game,
-                // so the unit nearest screen-center IS us. Drop it even when the
-                // candidate-class anchor (selfTr) points at the wrong object --
-                // that mismatch was the box+hp-bar drawn on ourselves.
-                int selfIdx = -1; float selfCD = 1e9f;
-                for (size_t i = 0; i < keep.size(); ++i) {
-                    if (!keep[i].vis) continue;
-                    float cx = keep[i].fnx - 0.5f, cy = keep[i].fny - 0.5f;
-                    float cd = cx * cx + cy * cy;
-                    if (cd < selfCD) { selfCD = cd; selfIdx = (int)i; }
+                // so the unit nearest screen-center IS us -- but ONLY when we have
+                // no world anchor. With a valid selfTr the distance test above is
+                // exact, and the centre test was eating the enemy you were fighting
+                // (he stands at screen-centre too), which is the box that vanished
+                // on contact.
+                if (!haveSp) {
+                    int selfIdx = -1; float selfCD = 1e9f;
+                    for (size_t i = 0; i < keep.size(); ++i) {
+                        if (!keep[i].vis) continue;
+                        float cx = keep[i].fnx - 0.5f, cy = keep[i].fny - 0.5f;
+                        float cd = cx * cx + cy * cy;
+                        if (cd < selfCD) { selfCD = cd; selfIdx = (int)i; }
+                    }
+                    if (selfIdx >= 0 && selfCD < 0.0144f) keep.erase(keep.begin() + selfIdx);
                 }
-                if (selfIdx >= 0 && selfCD < 0.0144f) keep.erase(keep.begin() + selfIdx);   // within 0.12 of center
             }
             out.swap(keep);
+
+            // jungle camps / monsters: no box, no line. Class name or GameObject
+            // name says what it is; both are cheap to read once per tracked unit.
+            {
+                std::vector<GHero> kep;
+                kep.reserve(out.size());
+                for (auto& hh : out) {
+                    IL2Obj* src = hh.srcObj ? hh.srcObj : hh.srcTr;
+                    if (monster_obj(src)) continue;
+                    kep.push_back(hh);
+                }
+                out.swap(kep);
+            }
             if (doScan) {   // FIX (lag): cache strategy-only units for off-scan frames
                 g_stratHeroes.clear();
                 for (auto& hh : out) {
@@ -2335,21 +2407,28 @@ static double g_touchT0 = 0;
         if (g_camObj) {
             float fnx2, fny2, hnx2, hny2;
             bool okf2 = project_pt(g_camObj, g.feet, fnx2, fny2, (int)(W * g_scale), (int)(H * g_scale));
-            bool okh2 = project_pt(g_camObj, g.head, hnx2, hny2, (int)(W * g_scale), (int)(H * g_scale));
-            if (okf2 && okh2) {
+            bool okh2 = okf2 && project_pt(g_camObj, g.head, hnx2, hny2, (int)(W * g_scale), (int)(H * g_scale));
+            if (okf2) {
+                // head behind the near plane (you are standing on top of him):
+                // derive it instead of dropping the box
+                if (!okh2) { hnx2 = fnx2; hny2 = fny2 - head_norm_height(g.dist); }
                 g.fnx = fnx2; g.fny = fny2; g.hnx = hnx2; g.hny = hny2;
+                g.hok = okh2;   // real head projected -> box top can use it
                 g.vis = (fnx2 > -0.15f && fnx2 < 1.15f && fny2 > -0.15f && fny2 < 1.15f);
-            } else g.vis = false;
+            } else { g.vis = false; g.hok = false; }
         }
-        if (!g.vis) continue;
-        // one box per game object, and smooth that box's screen-space history
+        // one box per game object, and a short hold through a bad read
         const uintptr_t key = hero_key(g);
         if (key) {
             bool seen = false;
             for (auto d : drawn) if (d == key) { seen = true; break; }
             if (seen) continue;
             drawn.push_back(key);
-            smooth_screen(key, g.fnx, g.fny, g.hnx, g.hny);
+        }
+        if (g.vis) {
+            if (key) smooth_screen(key, g.fnx, g.fny, g.hnx, g.hny);
+        } else if (!screen_hold(key, g.fnx, g.fny, g.hnx, g.hny)) {
+            continue;
         }
         CGFloat x1 = g.hnx * W, y1 = g.hny * H;
         CGFloat x2 = g.fnx * W, y2 = g.fny * H;
@@ -2362,6 +2441,15 @@ static double g_touchT0 = 0;
         CGFloat h = (CGFloat)(2.2 / (2.0 * depthM * th2)) * H;
         if (h < 14) h = 14;
         if (h > H * 0.5f) h = H * 0.5f;
+        // FIX (glue): when the head point actually projected, it IS the top of the
+        // model -- use it. The FOV estimate above is only a fallback for frames
+        // where the head sits behind the near plane. This is what makes the box
+        // hug the hero instead of sitting a few pixels low/high while moving.
+        if (g.hok && y1 < bot - 8.f) {
+            h = bot - y1;
+            if (h > H * 0.9f) h = H * 0.9f;
+            if (h < 14.f) h = 14.f;   // head and feet nearly overlap -> keep it visible
+        }
         CGFloat top = bot - h;
         CGFloat cx = (x1 + x2) * 0.5f;
         CGFloat w = MAX(h * 0.45f, 16.f);
@@ -2402,6 +2490,25 @@ static double g_touchT0 = 0;
 }
 @end
 
+// ---------------- overlay window ----------------
+// The paid tool draws on its OWN UIWindow above the game, not as a subview of
+// the game's key window. That difference matters more than it looks: a subview
+// inherits the game's layer tree, so every time the game rebuilds views (back
+// from shop, death cam, rotate, popup) it can be clipped, sent behind, or
+// re-laid-out -- which is one of the ways boxes "vanish" mid-fight. A window at
+// alert+1 cannot be covered by the game at all.
+@interface PassWin : UIWindow @end
+@implementation PassWin
+- (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
+    UIView* v = [super hitTest:point withEvent:event];
+    // GView claims only the small hold-button rect. Everything else has to fall
+    // through to the game -- a full-screen window that eats touches would make
+    // the game unplayable.
+    if (v && v != self) return v;
+    return nil;
+}
+@end
+
 @interface GLayer : NSObject
 @property (nonatomic, strong) UIWindow* win;
 @property (nonatomic, strong) GView* view;
@@ -2415,53 +2522,68 @@ static double g_touchT0 = 0;
     dispatch_once(&o, ^{ s = [[GLayer alloc] init]; });
     return s;
 }
-- (UIWindow*)findWin {
+- (UIWindowScene*)findScene {
     if (@available(iOS 13.0, *)) {
         for (UIScene* sc in [UIApplication sharedApplication].connectedScenes) {
             if ([sc isKindOfClass:[UIWindowScene class]] &&
-                sc.activationState == UISceneActivationStateForegroundActive) {
-                UIWindowScene* ws = (UIWindowScene*)sc;
-                for (UIWindow* w in ws.windows) if (w.isKeyWindow) return w;
-                return ws.windows.firstObject;
-            }
+                sc.activationState == UISceneActivationStateForegroundActive &&
+                ((UIWindowScene*)sc).windows.count > 0) return (UIWindowScene*)sc;
         }
     }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return [UIApplication sharedApplication].windows.firstObject;
-#pragma clang diagnostic pop
+    return nil;
+}
+- (void)teardown {
+    [self.link invalidate];
+    self.link = nil;
+    [self.view removeFromSuperview];
+    self.view = nil;
+    self.win.hidden = YES;
+    self.win = nil;
+}
+- (void)attachToWindow:(UIWindow*)w {
+    self.win = w;
+    UIView* host = w.rootViewController.view ? w.rootViewController.view : w;
+    GView* v = [[GView alloc] initWithFrame:w.bounds];
+    v.backgroundColor = [UIColor clearColor];
+    v.opaque = NO;
+    v.userInteractionEnabled = YES;   // only the small hold-area actually takes touches
+    v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [host addSubview:v];
+    self.view = v;
+    self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 - (void)start {
     if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
-    UIWindow* w = [self findWin];
-    if (!w) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [self start]; });
-        return;
-    }
-    if (self.win != w) {
-        [self.view removeFromSuperview];
-        self.win = w;
-        self.view = [[GView alloc] initWithFrame:w.bounds];
-        self.view.backgroundColor = [UIColor clearColor];
-        self.view.opaque = NO;
-        self.view.userInteractionEnabled = YES;   // only the small hold-area actually takes touches
-        self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [w addSubview:self.view];
-        if (!self.link) {
-            self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-            [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    UIWindowScene* ws = nil;
+    if (@available(iOS 13.0, *)) {
+        ws = [self findScene];
+        if (!ws) {   // scene not up yet (splash / very first frames)
+            if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ [self start]; });
+            return;
         }
+        if (self.win && self.win.windowScene != ws) [self teardown];
     }
-    // FIX (glitch): do NOT force-reset the frame every second -- that fought
-    // the game's own reshape during touch-swipe/rotation and broke the aspect.
-    // Only resize when the window bounds actually changed.
-    static CGRect s_lastB = {{0,0},{0,0}};
-    if (!CGRectEqualToRect(s_lastB, self.win.bounds)) {
-        s_lastB = self.win.bounds;
-        self.view.frame = self.win.bounds;
+    if (self.win && self.win.hidden) [self teardown];
+    if (!self.win) {
+        PassWin* w = nil;
+        if (@available(iOS 13.0, *)) {
+            w = [[PassWin alloc] initWithWindowScene:ws];
+        } else {
+            w = [[PassWin alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        }
+        w.windowLevel = UIWindowLevelAlert + 1.0;   // above the game, above its popups
+        w.backgroundColor = [UIColor clearColor];
+        w.opaque = NO;
+        UIViewController* vc = [[UIViewController alloc] init];   // window needs a root VC to lay out
+        vc.view.backgroundColor = [UIColor clearColor];
+        w.rootViewController = vc;
+        w.hidden = NO;   // NOT makeKeyAndVisible: the game must stay the key window
+        [self attachToWindow:w];
     }
-    [self.win bringSubviewToFront:self.view];
+    [self.view.superview bringSubviewToFront:self.view];
 }
 - (void)tick:(CADisplayLink*)l {
     CGRect b = self.view.bounds;
