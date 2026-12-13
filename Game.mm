@@ -107,6 +107,8 @@ static IL2Method *M_camMain = nullptr, *M_camAll = nullptr, *M_camGetFov = nullp
 static IL2Method *M_camW2VP = nullptr;
 static IL2Method *M_getGO = nullptr, *M_objName = nullptr, *M_getScale = nullptr;  // creep filter + scale probe
 static IL2Method *M_camPix = nullptr;   // aspect-glitch probe: real render rect vs screen
+static IL2Method *M_getScene = nullptr, *M_sceneName = nullptr;  // scene gate (lobby vs battle)
+static std::string g_sceneName = "-";
 static IL2Method *M_find = nullptr, *M_findBy = nullptr;
 static IL2Obj* g_objType = nullptr;
 static IL2Class* g_heroCls = nullptr;
@@ -135,10 +137,22 @@ static double g_candSince = 0;
 static int g_moveCount = 0;
 static double g_lastMoveTime = 0;
 static double g_lastVisTime = 0;
+static bool ci(const std::string& s, const char* t);   // fwd for battle_now below
+
 // FIX (glitch): "in battle" = units seen on screen within the last 15s. All
 // debug panels + the tap box gate on this, so splash/lobby/loading stay clean
 // instead of overlay blocks sitting on the MLBB logo and lobby art.
 static bool battle_now(void) {
+    // FIX (glitch): the vis-sticky test alone fires in the LOBBY too (showroom
+    // models project as "visible units") -- that was the poster/lobby boxes.
+    // Scene name is the hard gate; vis-sticky is only the fallback.
+    if (!g_sceneName.empty() && g_sceneName != "-") {
+        const std::string& s = g_sceneName;
+        if (ci(s, "lobby") || ci(s, "login") || ci(s, "loading") ||
+            ci(s, "splash") || ci(s, "menu") || ci(s, "home")) return false;
+        if (ci(s, "battle") || ci(s, "match") || ci(s, "arena") ||
+            ci(s, "gameplay") || ci(s, "inbattle")) return true;
+    }
     return g_lastVisTime > 0 && (CFAbsoluteTimeGetCurrent() - g_lastVisTime) < 15.0;
 }
 static std::map<void*, GVec3> g_lastPos;
@@ -491,6 +505,12 @@ static void il2_init(void) {
     M_camSetFov = P_meth(K_cam, "set_fieldOfView", 1);
     M_camW2VP   = P_meth(K_cam, "WorldToViewportPoint", 1);
     M_camPix    = P_meth(K_cam, "get_pixelRect", 0);
+    {   IL2Class* K_sm = P_cls(g_core, "UnityEngine.SceneManagement", "SceneManager");
+        IL2Class* K_sc = P_cls(g_core, "UnityEngine.SceneManagement", "Scene");
+        M_getScene   = K_sm ? P_meth(K_sm, "get_activeScene", 0) : nullptr;
+        M_sceneName  = K_sc ? P_meth(K_sc, "get_name", 0) : nullptr;
+        dlog("scene: mgr=%d scn=%d", M_getScene ? 1 : 0, M_sceneName ? 1 : 0);
+    }
     M_find      = P_meth(K_obj, "FindObjectsOfType", 1);
     M_findBy    = P_meth(K_obj, "FindObjectsByType", 2);
     M_resFind   = K_res ? P_meth(K_res, "FindObjectsOfTypeAll", 1) : nullptr;
@@ -1417,6 +1437,21 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         if (!tr) continue;
         GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
         if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        if (haveSelf) {
+            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
+            if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
+            if (fabsf(dy) > nearY) continue;                              // sky / background props
+        }
+        bool dup = false;
+        for (size_t s = 0; s < seen.size(); ++s) {
+            float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
+            if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
+        }
+        if (dup) continue;
+        // FIX (lag+delay): the two-invoke GameObject-name read, the movement
+        // bookkeeping and the scale probe now run ONLY for parts that survive
+        // the cheap distance/dedup filters -- most of the 400 raw parts are
+        // body pieces of already-seen heroes and never reach here.
         if (creep_name(go_name(o))) continue;   // FIX (ESP): no boxes/lines on creeps
         {   // FIX (training): units that have NEVER moved (AI-off bots standing
             // at spawn, lobby showroom models) get no box. Once a unit has truly
@@ -1439,17 +1474,6 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
                 if (sc.y > g_rendSMax) g_rendSMax = sc.y;
             }
         }
-        if (haveSelf) {
-            float dx = p.x - selfPos.x, dy = p.y - selfPos.y, dz = p.z - selfPos.z;
-            if (sqrtf(dx * dx + dy * dy + dz * dz) < tolSelf) continue;   // us
-            if (fabsf(dy) > nearY) continue;                              // sky / background props
-        }
-        bool dup = false;
-        for (size_t s = 0; s < seen.size(); ++s) {
-            float ex = seen[s].x - p.x, ez = seen[s].z - p.z;
-            if (sqrtf(ex * ex + ez * ez) < tolSelf) { dup = true; break; }
-        }
-        if (dup) continue;
         seen.push_back(p);
 
         GHero g;
@@ -1569,6 +1593,15 @@ static void gm_frame(void) {
     // unit auto-detect: bird-view camera sits high in cm-space (>50) vs metres (~15-25)
     g_cmUnits = fabsf(g_campos.y) > 50.f;
 
+    // FIX (glitch): refresh the active scene name ~1x/sec for the battle gate.
+    {   static int s_scn = 0;
+        if ((++s_scn % 30) == 0 && M_getScene && M_sceneName) {
+            IL2Obj* sc = il2_call(M_getScene, nullptr, nullptr);
+            if (sc) { IL2Obj* sn = il2_call(M_sceneName, sc, nullptr);
+                      if (sn) { std::string nm = rd_name((uintptr_t)sn); if (!nm.empty()) g_sceneName = nm; } }
+        }
+    }
+
     std::vector<GHero> out;
     IL2Obj* selfTr = nullptr;
     float selfBest = 1e9f;
@@ -1659,15 +1692,18 @@ static void gm_frame(void) {
         std::vector<GVec3> baseFeet;
         for (auto& hh : out) baseFeet.push_back(hh.feet);
         if (doScan) {
-        if (haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh);
-        if (nG == 0) nR = field_units(cam, sp, haveSp, out, sw, sh);          // hp-field classes, skips self itself
-        if (nG == 0 && nR == 0) nR = named_units(cam, selfTr, out, sw, sh);   // hero-named class family
-        if (nG == 0 && nR == 0) nR = view_units(cam, sp, haveSp, out, sw, sh); // *View / animator models
-        // Renderer pass deliberately takes haveSelf=false: selfTr here is merely
-        // "nearest candidate object to the camera", which in bird-view drags the
-        // |dy|<nearY filter around a wrong point and deletes real enemies.
-        // Self is removed once, centrally, below -- after units are collected.
+        // FIX (lag+delay): CHEAPEST working path first, heaviest last.
+        // field = cached class lists only. renderer = the path that actually
+        // worked on device (diag "R.."). group_units enumerates EVERY scene
+        // object and was running first at full cost -- now last-resort and
+        // throttled to 1-in-5 scans, so it can no longer stall the frame.
+        // Renderer takes haveSelf=false (selfTr is only "nearest candidate to
+        // camera"); self is removed centrally below, by screen-center.
+        if (nG == 0) nR = field_units(cam, sp, haveSp, out, sw, sh);
         if (nG == 0 && nR == 0) nR = renderer_units(cam, sp, false, out, sw, sh);
+        if (nG == 0 && nR == 0) nR = named_units(cam, selfTr, out, sw, sh);
+        if (nG == 0 && nR == 0) nR = view_units(cam, sp, haveSp, out, sw, sh);
+        if (nG == 0 && nR == 0) { static int s_grp = 0; if ((++s_grp % 5) == 0 && haveSp) nG = group_units(cam, sp, haveSp, out, sw, sh); }
         if (nG == 0 && nR == 0) nR = moving_units(cam, sp, haveSp, out, sw, sh);
         ex = nG + nR;
         } else {
@@ -1716,6 +1752,19 @@ static void gm_frame(void) {
                     if (sqrtf(dx * dx + dy * dy + dz * dz) < tol) continue;   // that's us
                 }
                 keep.push_back(hh);
+            }
+            {   // FIX (self-box): the camera is glued to OUR hero in this game,
+                // so the unit nearest screen-center IS us. Drop it even when the
+                // candidate-class anchor (selfTr) points at the wrong object --
+                // that mismatch was the box+hp-bar drawn on ourselves.
+                int selfIdx = -1; float selfCD = 1e9f;
+                for (size_t i = 0; i < keep.size(); ++i) {
+                    if (!keep[i].vis) continue;
+                    float cx = keep[i].fnx - 0.5f, cy = keep[i].fny - 0.5f;
+                    float cd = cx * cx + cy * cy;
+                    if (cd < selfCD) { selfCD = cd; selfIdx = (int)i; }
+                }
+                if (selfIdx >= 0 && selfCD < 0.0144f) keep.erase(keep.begin() + selfIdx);   // within 0.12 of center
             }
             out.swap(keep);
             if (doScan) {   // FIX (lag): cache strategy-only units for off-scan frames
@@ -1778,10 +1827,10 @@ static void gm_frame(void) {
 static void gm_tick_main(void) {
     if (![NSThread isMainThread]) return;
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
-    // FIX (lag): full frame logic at 30Hz instead of 60. Drone/ESP stay smooth
-    // enough for a MOBA; the heavy FindObjectsOfType scans halved outright.
+    // FIX (lag): full frame logic at 20Hz instead of 60. Drone/ESP stay smooth
+    // enough for a MOBA; the heavy FindObjectsOfType scans cut 3x outright.
     static int s_fr = 0;
-    if ((++s_fr & 1) == 0) return;
+    if ((++s_fr % 3) != 0) return;
     if (!g_t0) g_t0 = CFAbsoluteTimeGetCurrent();
 
     // 1) initialize the engine (il2cpp + UnityEngine + Camera). Drone works after this.
@@ -1877,7 +1926,7 @@ static double g_touchT0 = 0;
     char info[768];
     if (g_inited) {
         snprintf(info, sizeof(info),
-                 "V6 %s\ncls:%s [%d/%zu] L:%d\nn:%d val:%d inf:%d vis:%d\ncam:%d units:%s fov:%.0f nf:%.0f\nobjs:%d enum:%d cands:%zu r:%d\nesp:%d drone:%d zoom:%.1f\nhp:%zu name:%zu",
+                 "V6 %s\ncls:%s [%d/%zu] L:%d\nn:%d val:%d inf:%d vis:%d\ncam:%d units:%s fov:%.0f nf:%.0f\nobjs:%d enum:%d cands:%zu r:%d\nesp:%d drone:%d zoom:%.1f\nhp:%zu name:%zu scn:%s",
                  g_stage.c_str(),
                  cname(g_heroCls).c_str(), g_candIdx + 1, g_cands.size(), g_locked ? 1 : 0,
                  g_objcount, g_validCount, g_infrontCount, g_visCount,
@@ -1886,7 +1935,7 @@ static double g_touchT0 = 0;
                  pref("TIFFANY_esp_enable", false) ? 1 : 0,
                  pref("TIFFANY_drone_enable", false) ? 1 : 0,
                  preff("TIFFANY_drone_zoom", 1.6f),
-                 O_hp, O_name);
+                 O_hp, O_name, g_sceneName.c_str());
     } else {
         snprintf(info, sizeof(info), "V6 %s\nimg:%d objs:%d enum:%d s:%d",
                  g_stage.c_str(), g_imgCount, g_totalObjs, g_enumMode, g_scans);
