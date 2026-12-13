@@ -43,6 +43,8 @@ typedef IL2Class* (*f_cls)(IL2Image*, const char*, const char*);
 typedef const char* (*f_clsname)(IL2Class*);
 typedef IL2Class* (*f_objcls)(IL2Obj*);
 typedef IL2Field* (*f_field)(IL2Class*, const char*);
+typedef IL2Field* (*f_fields)(IL2Class*, void**);
+typedef const char* (*f_fieldname)(IL2Field*);
 typedef size_t (*f_foff)(IL2Field*);
 typedef IL2Type* (*f_ctype)(IL2Class*);
 typedef IL2Obj* (*f_tobj)(IL2Type*);
@@ -57,6 +59,7 @@ static f_dom P_dom; static f_asm P_asm; static f_img P_img; static f_imgname P_i
 static f_imgcount P_imgcount; static f_imgclass P_imgclass;
 static f_cls P_cls; static f_clsname P_clsname; static f_objcls P_objcls;
 static f_field P_field; static f_foff P_foff; static f_ctype P_ctype; static f_tobj P_tobj;
+static f_fields P_fields; static f_fieldname P_fieldname;
 static f_meth P_meth; static f_invoke P_invoke; static f_attach P_attach; static f_parent P_parent;
 static IL2Domain* g_domain = nullptr;
 
@@ -71,6 +74,8 @@ static bool il2_load(void) {
     LD(P_clsname, "il2cpp_class_get_name");
     LD(P_objcls, "il2cpp_object_get_class");
     LD(P_field, "il2cpp_class_get_field_from_name");
+    LD(P_fields, "il2cpp_class_get_fields");
+    LD(P_fieldname, "il2cpp_field_get_name");
     LD(P_foff, "il2cpp_field_get_offset");
     LD(P_ctype, "il2cpp_class_get_type");
     LD(P_tobj, "il2cpp_type_get_object");
@@ -736,6 +741,25 @@ static void discover(void) {
         g_stage = "no hero class"; dlog("RESULT: no class"); write_diag(); return;
     }
 
+    {   // FIX (hp/name dead): dump the REAL field names of the top classes so
+        // the next screenshot tells us the exact hp/transform/name fields on
+        // this build instead of guessing lists that may miss obfuscated names.
+        auto dump_fields = [&](IL2Class* k, const char* tag) {
+            if (!k || !P_fields || !P_fieldname || !P_foff) return;
+            std::string s = tag; s += " "; s += cname(k); s += ":";
+            void* it = nullptr; IL2Field* f = nullptr; int n = 0;
+            while ((f = P_fields(k, &it)) != nullptr && n < 26) {
+                const char* fn = P_fieldname(f);
+                if (fn) { s += " "; s += fn; s += "@"; s += std::to_string((unsigned long long)P_foff(f)); }
+                n++;
+            }
+            dlog("%s", s.c_str());
+        };
+        for (size_t i = 0; i < g_unitClasses.size() && i < 3; ++i) dump_fields(g_unitClasses[i], "UFLD");
+        for (size_t i = 0; i < g_namedCls.size() && i < 2; ++i) dump_fields(g_namedCls[i], "NFLD");
+        if (!g_cands.empty()) dump_fields(g_cands[0], "CFLD");
+    }
+
     set_candidate(0);
 
     g_cands_ready = true;
@@ -1080,6 +1104,7 @@ static int scale_band_filter(std::vector<GHero>& out, size_t start) {
     if (sc.size() < 3) return (int)(out.size() - start);
     std::sort(sc.begin(), sc.end());
     float med = sc[sc.size() / 2];
+    g_bandMed = med;
     float lo = med * 0.78f, hi = med * 1.65f;
     std::vector<GHero> kept;
     for (size_t i = start; i < out.size(); ++i) {
@@ -1538,6 +1563,8 @@ static int view_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
 static std::map<void*, GVec3> g_rendPos;
 static std::map<void*, float> g_rendMoved;
 static float g_rendSMin = 9.f, g_rendSMax = 0.f;   // scale probe (logged in diag)
+static std::string g_rendNames;                    // accepted GameObject names (diag)
+static float g_bandMed = 0.f;                      // hero scale median (diag)
 
 // Strategy 5: RENDERERS. An enemy hero cannot be drawn on screen without a skinned mesh,
 // so every hero model in the scene is found through SkinnedMeshRenderer instances.
@@ -1546,7 +1573,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     if (!cam || !M_getTr || !M_getPos) return 0;
     IL2Class* k = K_skinned;
     if (!k) return 0;
-    g_rendSMin = 9.f; g_rendSMax = 0.f;
+    g_rendSMin = 9.f; g_rendSMax = 0.f; g_rendNames.clear();
     size_t outStartR = out.size();
     int c = 0;
     IL2Obj* a = find_all(type_of(k), &c);
@@ -1616,7 +1643,19 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         g.feet = p;
         g.head = GVec3{ p.x, p.y + heroH, p.z };
         g.hp = 100.f;
-        g.name.clear();
+        {   // FIX (Name ESP): model GameObject name IS the hero/skin name on
+            // this build -- strip path + "(Clone)" and use it as the label.
+            std::string gn = go_name(o);
+            size_t sl = gn.rfind('/');
+            if (sl != std::string::npos) gn = gn.substr(sl + 1);
+            size_t cp = gn.find(" (Clone)"); if (cp != std::string::npos) gn = gn.substr(0, cp);
+            cp = gn.find("(Clone)"); if (cp != std::string::npos) gn = gn.substr(0, cp);
+            g.name = gn;
+            if (!gn.empty() && g_rendNames.find(gn) == std::string::npos && g_rendNames.size() < 110) {
+                if (!g_rendNames.empty()) g_rendNames += ",";
+                g_rendNames += gn;
+            }
+        }
         float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
         g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
         g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
@@ -1636,7 +1675,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     }
     if (added > 0) added = scale_band_filter(out, outStartR);   // FIX: keep hero band only
     if (added > 0) {
-        char b[48]; snprintf(b, sizeof(b), "R%d/%d s%.2f-%.2f", added, c, g_rendSMin > g_rendSMax ? 0.f : g_rendSMin, g_rendSMax);
+        char b[200]; snprintf(b, sizeof(b), "R%d/%d s%.2f-%.2f med%.2f [%s]", added, c, g_rendSMin > g_rendSMax ? 0.f : g_rendSMin, g_rendSMax, g_bandMed, g_rendNames.c_str());
         g_unitDiag = b;
     }
     return added;
@@ -1872,7 +1911,7 @@ static void gm_frame(void) {
             // any drawn hero standing at the same feet position.
             std::vector<GHero> tmpF;
             field_units(cam, sp, haveSp, tmpF, sw, sh, true);
-            float tolE = g_cmUnits ? 120.f : 1.2f;
+            float tolE = g_cmUnits ? 250.f : 2.5f;   // logic feet vs mesh origin can differ
             for (auto& h : out) {
                 if (h.srcObj) continue;
                 for (auto& f : tmpF) {
@@ -1906,8 +1945,8 @@ static void gm_frame(void) {
                 snprintf(b, sizeof(b), "G%d L%d %s", nG, g_grpLvl, g_grpName.c_str());
                 g_unitDiag = b;
             } else {
-                char b[64];
-                snprintf(b, sizeof(b), "R%d (G0)", nR);
+                char b[220];
+                snprintf(b, sizeof(b), "R%d (G0) %s", nR, g_unitDiag.c_str());
                 g_unitDiag = b;
             }
         }
