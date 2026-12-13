@@ -174,6 +174,7 @@ static int g_namedPickRank = -1;
 // unit classes found by their FIELDS (hp) - works even when every hero has its own class
 static std::vector<IL2Class*> g_unitClasses;
 static std::map<IL2Class*, uintptr_t> g_hpOff;
+static std::map<IL2Class*, uintptr_t> g_maxOff, g_nameOff;
 static std::vector<IL2Class*> g_rendCls;   // view/renderer classes (hero models)
 
 static std::string g_stage = "boot";
@@ -227,6 +228,36 @@ static uintptr_t unit_field_off(IL2Class* k) {
     }
     return 0;
 }
+// same parent-walk for the max-hp and name fields (health-bar fraction + Name ESP)
+static uintptr_t unit_maxhp_off(IL2Class* k) {
+    if (!k || !P_field) return 0;
+    const char* mn[] = { "maxHp", "maxHealth", "max_hp", "HpMax", "hpMax", "mMaxHp", "MaxHp", "HPValue" };
+    IL2Class* c = k;
+    for (int g = 0; c && g < 8; ++g) {
+        for (int i = 0; i < 8; ++i) { IL2Field* f = P_field(c, mn[i]); if (f) return P_foff(f); }
+        if (!P_parent) break; c = P_parent(c);
+    }
+    return 0;
+}
+static uintptr_t unit_name_off(IL2Class* k) {
+    if (!k || !P_field) return 0;
+    const char* nn[] = { "name", "playerName", "heroName", "nickName", "Name", "mName", "player_name" };
+    IL2Class* c = k;
+    for (int g = 0; c && g < 8; ++g) {
+        for (int i = 0; i < 7; ++i) { IL2Field* f = P_field(c, nn[i]); if (f) return P_foff(f); }
+        if (!P_parent) break; c = P_parent(c);
+    }
+    return 0;
+}
+static float rd_hp_at(IL2Obj* o, uintptr_t off) {   // hp may be float or int field
+    if (!o || !off) return 100.f;
+    float v = g_get<float>((uintptr_t)o + off);
+    if (v > 0.f && v < 1.0e7f) return v;
+    int iv = g_get<int32_t>((uintptr_t)o + off);
+    if (iv > 0 && iv < 10000000) return (float)iv;
+    return v;
+}
+
 static bool is_component(IL2Class* k) {
     if (!k) return false;
     IL2Class* c = k;
@@ -603,8 +634,11 @@ static void discover(void) {
             if (e.second < 1 || e.second > 40) continue;
             std::string nm = cname(k);
             if (engine_base(nm) || junk_name(nm) || creep_name(nm)) continue;
-            if (K_comp && !is_component(k)) continue;
+            // FIX (unit classes: 0): do NOT require Component here -- the hero
+            // logic class is a plain object; tr_of() reads its transform field.
             if (g_hpOff.find(k) == g_hpOff.end()) g_hpOff[k] = unit_field_off(k);
+            if (g_maxOff.find(k) == g_maxOff.end()) g_maxOff[k] = unit_maxhp_off(k);
+            if (g_nameOff.find(k) == g_nameOff.end()) g_nameOff[k] = unit_name_off(k);
             if (!g_hpOff[k]) continue;
             u.push_back(std::make_pair(e.second, k));
         }
@@ -746,7 +780,8 @@ static std::string rd_name(uintptr_t str) {
 }
 
 struct GHero { GVec3 feet, head; float hp; float dist; std::string name; bool vis; float hnx, hny, fnx, fny;
-               IL2Obj* srcTr = nullptr; };
+               IL2Obj* srcTr = nullptr;
+               IL2Obj* srcObj = nullptr; uintptr_t hpOff = 0, nameOff = 0; float hpMax = 0; };
 static std::vector<GHero> g_heroes;
 static GVec3 g_campos;
 static IL2Obj* g_camObj = nullptr;   // FIX (magnet): cached battle camera for per-draw reprojection
@@ -1030,11 +1065,68 @@ static int named_units(IL2Obj* cam, IL2Obj* selfTr, std::vector<GHero>& out, int
     return added;
 }
 
+// FIX (creeps by size): heroes all ride at ONE model scale; lane creeps sit
+// below it, lord/turtle-class monsters above it. Measure the median scale of
+// everything this scan found and keep only the hero band around it -- no
+// guessed constants, adapts to whatever the real hero scale is on device.
+static int scale_band_filter(std::vector<GHero>& out, size_t start) {
+    if (!M_getScale || out.size() <= start) return (int)(out.size() - start);
+    std::vector<float> sc;
+    for (size_t i = start; i < out.size(); ++i) {
+        if (!out[i].srcTr) continue;
+        GVec3 s = bx_vec(il2_call(M_getScale, out[i].srcTr, nullptr));
+        if (s.y > 0.01f && s.y < 99.f) sc.push_back(s.y);
+    }
+    if (sc.size() < 3) return (int)(out.size() - start);
+    std::sort(sc.begin(), sc.end());
+    float med = sc[sc.size() / 2];
+    float lo = med * 0.78f, hi = med * 1.65f;
+    std::vector<GHero> kept;
+    for (size_t i = start; i < out.size(); ++i) {
+        float sy = -1.f;
+        if (out[i].srcTr) { GVec3 s = bx_vec(il2_call(M_getScale, out[i].srcTr, nullptr));
+                            if (s.y > 0.01f && s.y < 99.f) sy = s.y; }
+        if (sy > 0.f && (sy < lo || sy > hi)) continue;   // small creep / big monster
+        kept.push_back(out[i]);
+    }
+    int keptN = (int)kept.size();
+    out.erase(out.begin() + (long)start, out.end());
+    out.insert(out.end(), kept.begin(), kept.end());
+    return keptN;
+}
+
+// FIX (unit classes: 0 on device): hero LOGIC objects in this game are plain
+// C# objects, not Components -- get_transform does not exist on them. Their
+// model Transform sits in a field (transform/mTransform/view/model...).
+// tr_of resolves either shape; field-only objects return the field pointer.
+static IL2Obj* tr_of(IL2Obj* o, IL2Class* k) {
+    if (!o) return nullptr;
+    if (!K_comp || is_component(k)) { IL2Obj* t = M_getTr ? il2_call(M_getTr, o, nullptr) : nullptr; if (t) return t; }
+    if (!P_field) return nullptr;
+    const char* tn[] = { "transform", "mTransform", "viewTransform", "mView", "view", "model", "mModel", "rigTransform" };
+    IL2Class* c = k;
+    for (int g = 0; c && g < 6; ++g) {
+        for (int i = 0; i < 8; ++i) {
+            IL2Field* f = P_field(c, tn[i]);
+            if (!f) continue;
+            uintptr_t off = P_foff(f);
+            if (!off) continue;
+            IL2Obj* p = (IL2Obj*)g_get<uintptr_t>((uintptr_t)o + off);
+            if (!p) continue;
+            std::string cn = P_objcls ? cname(P_objcls(p)) : std::string();
+            if (ci(cn, "transform")) return p;
+        }
+        if (!P_parent) break; c = P_parent(c);
+    }
+    return nullptr;
+}
+
 // Strategy 3: every object whose class has an hp field is a unit (heroes, mostly).
 // This works even when each hero has its own class (so no "n=10 class" exists).
 static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
-                       std::vector<GHero>& out, int sw, int sh) {
+                       std::vector<GHero>& out, int sw, int sh, bool skipMoveGate = false) {
     if (!cam || g_unitClasses.empty() || !M_getTr || !M_getPos) return 0;
+    size_t outStartF = out.size();
     float heroH = g_cmUnits ? 180.f : 1.8f;
     float selfTol = g_cmUnits ? 120.f : 1.2f;
     int added = 0;
@@ -1051,15 +1143,14 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         for (int j = 0; j < lim; ++j) {
             IL2Obj* o = il2_at((IL2Array*)a2, j);
             if (!o) continue;
-            float hp = g_get<float>((uintptr_t)o + off);
+            float hp = rd_hp_at((IL2Obj*)o, off);
             if (!(hp > 0.f) || hp > 1.0e7f) continue;
-            IL2Obj* tr = il2_call(M_getTr, o, nullptr);
+            IL2Obj* tr = tr_of((IL2Obj*)o, k);
             if (!tr) continue;
             GVec3 p = bx_vec(il2_call(M_getPos, tr, nullptr));
             if (p.x == 0 && p.y == 0 && p.z == 0) continue;
             if (creep_name(go_name(o))) continue;   // FIX: jungle creeps have hp too
-            {   // movement gate (shared with renderer maps are keyed by object;
-                // field objects are logic objects -- own map, same rule)
+            if (!skipMoveGate) {   // movement gate (own map; enrichment pass skips it)
                 static std::map<void*, GVec3> s_fPos; static std::map<void*, float> s_fMov;
                 auto itm = s_fPos.find((void*)o); float mv = 0.f;
                 if (itm != s_fPos.end()) { float a=p.x-itm->second.x, b=p.y-itm->second.y, c=p.z-itm->second.z; mv = sqrtf(a*a+b*b+c*c); }
@@ -1084,7 +1175,12 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             g.feet = p;
             g.head = GVec3{ p.x, p.y + heroH, p.z };
             g.hp = hp;
-            g.name.clear();
+            g.srcObj = (IL2Obj*)o; g.hpOff = off;   // FIX (hp/name ESP): live-read anchors
+            { uintptr_t noff = g_nameOff.count(k) ? g_nameOff[k] : 0;
+              g.nameOff = noff;
+              g.name = noff ? rd_name(g_get<uintptr_t>((uintptr_t)o + noff)) : std::string(); }
+            { uintptr_t moff = g_maxOff.count(k) ? g_maxOff[k] : 0;
+              g.hpMax = moff ? rd_hp_at((IL2Obj*)o, moff) : 0.f; }
             float dx = p.x - g_campos.x, dy = p.y - g_campos.y, dz = p.z - g_campos.z;
             g.dist = sqrtf(dx * dx + dy * dy + dz * dz) / (g_cmUnits ? 100.f : 1.f);
             g.vis = false; g.hnx = g.hny = g.fnx = g.fny = 0;
@@ -1103,6 +1199,7 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             added++;
         }
     }
+    if (added > 0) added = scale_band_filter(out, outStartF);   // FIX: keep hero band only
     if (added > 0) {
         char b[48];
         snprintf(b, sizeof(b), "F%zu u%d", g_unitClasses.size(), added);
@@ -1450,6 +1547,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     IL2Class* k = K_skinned;
     if (!k) return 0;
     g_rendSMin = 9.f; g_rendSMax = 0.f;
+    size_t outStartR = out.size();
     int c = 0;
     IL2Obj* a = find_all(type_of(k), &c);
     if (c <= 0) return 0;
@@ -1536,6 +1634,7 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         out.push_back(g);
         added++;
     }
+    if (added > 0) added = scale_band_filter(out, outStartR);   // FIX: keep hero band only
     if (added > 0) {
         char b[48]; snprintf(b, sizeof(b), "R%d/%d s%.2f-%.2f", added, c, g_rendSMin > g_rendSMax ? 0.f : g_rendSMin, g_rendSMax);
         g_unitDiag = b;
@@ -1766,6 +1865,27 @@ static void gm_frame(void) {
             ex = (int)g_stratHeroes.size();
         }
 
+        if (doScan && ex > 0) {
+            // FIX (hp/name ESP): renderer/group heroes have no hp or name (they
+            // were hardcoded 100/blank -- health bar never moved, Name ESP blank).
+            // Run the field path into a scratch list and copy hp/max/name onto
+            // any drawn hero standing at the same feet position.
+            std::vector<GHero> tmpF;
+            field_units(cam, sp, haveSp, tmpF, sw, sh, true);
+            float tolE = g_cmUnits ? 120.f : 1.2f;
+            for (auto& h : out) {
+                if (h.srcObj) continue;
+                for (auto& f : tmpF) {
+                    float dx = h.feet.x - f.feet.x, dz = h.feet.z - f.feet.z;
+                    if (sqrtf(dx*dx + dz*dz) < tolE) {
+                        h.hp = f.hp; h.hpMax = f.hpMax; h.name = f.name;
+                        h.srcObj = f.srcObj; h.hpOff = f.hpOff; h.nameOff = f.nameOff;
+                        break;
+                    }
+                }
+            }
+        }
+
         // merge the duplicates (the same unit found by several strategies)
         if (ex > 0) {
             std::vector<GHero> merged;
@@ -1867,32 +1987,12 @@ static void gm_frame(void) {
             float dd = sqrtf(cx * cx + cy * cy);
             if (dd < lim && dd < bd) { bd = dd; best = &g; }
         }
-        if (best) {
-            GQuat q;
-            if (look_quat(g_campos, best->head, q) && M_setRot) {
-                // FIX (joystick spin): slerp toward the target instead of an
-                // instant snap -- the snap was rotating the whole screen while
-                // the joystick was being pushed. Factor from the Aim menu.
-                float sm = preff("TIFFANY_aim_smooth", 0.12f);
-                if (sm < 0.02f) sm = 0.02f; if (sm > 1.f) sm = 1.f;
-                float dot = g_camrot.x*q.x + g_camrot.y*q.y + g_camrot.z*q.z + g_camrot.w*q.w;
-                // FIX (joystick spin): cap per-frame rotation to ~2 degrees so
-                // the camera can never whirl while the joystick is pushed.
-                { float ad = fabsf(dot); if (ad > 1.f) ad = 1.f;
-                  float ang = 2.f * acosf(ad);
-                  if (ang > 0.035f) { float cap = 0.035f / ang; if (sm > cap) sm = cap; } }
-                float sgn = dot < 0.f ? -1.f : 1.f;
-                GQuat r;
-                r.x = g_camrot.x + (sgn*q.x - g_camrot.x) * sm;
-                r.y = g_camrot.y + (sgn*q.y - g_camrot.y) * sm;
-                r.z = g_camrot.z + (sgn*q.z - g_camrot.z) * sm;
-                r.w = g_camrot.w + (sgn*q.w - g_camrot.w) * sm;
-                float rl = sqrtf(r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w);
-                if (rl > 1e-6f) { r.x/=rl; r.y/=rl; r.z/=rl; r.w/=rl; q = r; }
-                void* a[1] = { &q };
-                il2_call(M_setRot, ctr, a);
-            }
-        }
+        // FIX (joystick+fire spin): camera rotation REMOVED entirely. Every
+        // variant (snap, slerp, clamped) still swung the whole screen while
+        // moving + firing. Aim Assist no longer touches the camera; ESP
+        // box/line tracking is unaffected. (best target still computed above
+        // for future use; deliberately unused.)
+        (void)best; (void)bd; (void)lim;
     }
 
     g_heroes = std::move(out);
@@ -2138,6 +2238,11 @@ static double g_touchT0 = 0;
                 g.dist = sqrtf(dxl*dxl + dyl*dyl + dzl*dzl) / (g_cmUnits ? 100.f : 1.f);
             }
         }
+        if (g.srcObj) {   // FIX (hp/name ESP): live values every draw
+            if (g.hpOff) { float v = rd_hp_at(g.srcObj, g.hpOff); if (v > 0.f) g.hp = v; }
+            if (g.nameOff) { std::string nm2 = rd_name(g_get<uintptr_t>((uintptr_t)g.srcObj + g.nameOff));
+                             if (!nm2.empty()) g.name = nm2; }
+        }
         if (g_camObj) {
             float fnx2, fny2, hnx2, hny2;
             bool okf2 = project_pt(g_camObj, g.feet, fnx2, fny2, (int)(W * g_scale), (int)(H * g_scale));
@@ -2176,7 +2281,8 @@ static double g_touchT0 = 0;
             CGContextStrokeRect(c, CGRectMake(lx, top, w, h));
         }
         if (hp) {
-            CGFloat hh = h * MIN(1.f, MAX(0.f, g.hp / 100.f));
+            float frac = g.hpMax > 0.f ? g.hp / g.hpMax : g.hp / 100.f;
+            CGFloat hh = h * MIN(1.f, MAX(0.f, frac));
             CGContextSetRGBFillColor(c, 0, 0, 0, .55);
             CGContextFillRect(c, CGRectMake(lx - 8, top, 3, h));
             CGContextSetRGBFillColor(c, 0, 1, 0, .95);
