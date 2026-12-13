@@ -2501,11 +2501,16 @@ static double g_touchT0 = 0;
 @interface PassWin : UIWindow @end
 @implementation PassWin
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
-    UIView* v = [super hitTest:point withEvent:event];
-    // GView claims only the small hold-button rect. Everything else has to fall
-    // through to the game -- a full-screen window that eats touches would make
-    // the game unplayable.
-    if (v && v != self) return v;
+    // The overlay's root view is a full-screen transparent GView. Never let the
+    // window hierarchy decide -- a plain container view "claims" every point and
+    // then the game gets no touches at all (that is exactly what happened when
+    // this was a subview of the key window). Decide here instead: the hold
+    // button rect goes to us, everything else returns nil so UIKit hands the
+    // touch to the next window down, i.e. the game.
+    UIView* v = self.rootViewController.view;
+    if (!v || v.hidden || v.alpha < 0.01f || !v.window) return nil;
+    CGPoint p = [v convertPoint:point fromView:self];
+    if (CGRectContainsPoint(g_tapRect(v.bounds), p)) return v;
     return nil;
 }
 @end
@@ -2541,15 +2546,17 @@ static double g_touchT0 = 0;
     self.win.hidden = YES;
     self.win = nil;
 }
-- (void)attachToWindow:(UIWindow*)w {
-    self.win = w;
-    UIView* host = w.rootViewController.view ? w.rootViewController.view : w;
+- (GView*)makeViewForWindow:(UIWindow*)w {
+    // full-screen transparent draw surface; it IS the window's root view
     GView* v = [[GView alloc] initWithFrame:w.bounds];
     v.backgroundColor = [UIColor clearColor];
     v.opaque = NO;
-    v.userInteractionEnabled = YES;   // only the small hold-area actually takes touches
+    v.userInteractionEnabled = YES;   // touches are filtered in PassWin.hitTest
     v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [host addSubview:v];
+    return v;
+}
+- (void)attachToWindow:(UIWindow*)w view:(GView*)v {
+    self.win = w;
     self.view = v;
     self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -2578,11 +2585,15 @@ static double g_touchT0 = 0;
         w.windowLevel = UIWindowLevelAlert + 1.0;   // above the game, above its popups
         w.backgroundColor = [UIColor clearColor];
         w.opaque = NO;
-        UIViewController* vc = [[UIViewController alloc] init];   // window needs a root VC to lay out
-        vc.view.backgroundColor = [UIColor clearColor];
+        // FIX (dead touches): root view = the draw view itself. With a plain
+        // UIViewController.view wrapper in between, that invisible view claims
+        // every touch and the game stops receiving input entirely.
+        GView* v = [self makeViewForWindow:w];
+        UIViewController* vc = [[UIViewController alloc] init];
+        vc.view = v;
         w.rootViewController = vc;
         w.hidden = NO;   // NOT makeKeyAndVisible: the game must stay the key window
-        [self attachToWindow:w];
+        [self attachToWindow:w view:v];
     }
     [self.view.superview bringSubviewToFront:self.view];
 }
