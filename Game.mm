@@ -1226,7 +1226,8 @@ static int field_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
             added++;
         }
     }
-    if (added > 0) added = scale_band_filter(out, outStartF);   // FIX: keep hero band only
+    (void)outStartF;   // scale-band REMOVED: in classic the median lands on
+                       // minion scale and heroes fall outside the band
     if (added > 0) {
         char b[48];
         snprintf(b, sizeof(b), "F%zu u%d", g_unitClasses.size(), added);
@@ -1583,11 +1584,13 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
     // The old cap of 60 enumerated only the first few heroes in scene order --
     // enemies past 60 simply never existed. 400 raw parts dedup (below) to the
     // ~10 real heroes of both teams, including the ones we want boxes on.
-    if (c > 400) c = 400;
+    if (c > 800) c = 800;   // FIX (classic): first-400 in a 24k-object scene can
+                            // be all lane clutter; heroes may sit past the cap
 
     float heroH  = g_cmUnits ? 180.f : 1.8f;
-    float tolSelf = g_cmUnits ? 150.f : 1.5f;
-    float nearY   = g_cmUnits ? 600.f : 6.f;
+    float tolSelf = g_cmUnits ? 70.f : 0.7f;   // FIX (classic lane): tight cluster
+    float nearY   = g_cmUnits ? 600.f : 6.f;   // radius so a hero standing inside
+                                               // a minion wave is not deduped away
     int added = 0;
     std::vector<GVec3> seen;
     for (int i = 0; i < c; ++i) {
@@ -1673,8 +1676,10 @@ static int renderer_units(IL2Obj* cam, const GVec3& selfPos, bool haveSelf,
         g.srcTr = tr;   // FIX (magnet): live-read anchor for per-draw reprojection
         out.push_back(g);
         added++;
+        if (added >= 14) break;   // FIX (classic): 10 heroes + margin, stop early
     }
-    if (added > 0) added = scale_band_filter(out, outStartR);   // FIX: keep hero band only
+    (void)outStartR;   // scale-band REMOVED (see field note): heroes must never
+                       // be filtered by a guessed band; probe/med stay in diag
     if (added > 0) {
         char b[200]; snprintf(b, sizeof(b), "R%d/%d s%.2f-%.2f med%.2f [%s]", added, c, g_rendSMin > g_rendSMax ? 0.f : g_rendSMin, g_rendSMax, g_bandMed, g_rendNames.c_str());
         g_unitDiag = b;
@@ -1735,11 +1740,19 @@ static void gm_frame(void) {
             // FIX (aspect): never recapture while drone is ON. The old chase-recapture
             // locked the mid-animation FOV (video showed nf:30) and then multiplied
             // from that wrong base, so even DEFAULT zoom (1.6x = identity) stretched.
-            if (g_nativeFov <= 0) g_nativeFov = cur;
-            float factor = zoom / 1.6f;
-            if (factor < 0.35f) factor = 0.35f;
-            if (factor > 2.5f) factor = 2.5f;
-            float f = g_nativeFov * factor;
+            // FIX (drone aspect OFF broken): never capture native while drone
+            // is ON -- capturing a menu/low FOV here then "restores" it on
+            // toggle-off and the default camera stays stretched forever.
+            // Unknown native => factor 1 (no zoom applied at all) until the
+            // stable-capture path (drone OFF) has locked a real native FOV.
+            float factor = 1.f;
+            float baseFov = g_nativeFov > 0.f ? g_nativeFov : cur;
+            if (g_nativeFov > 0.f) {
+                factor = zoom / 1.6f;
+                if (factor < 0.35f) factor = 0.35f;
+                if (factor > 2.5f) factor = 2.5f;
+            }
+            float f = baseFov * factor;
             if (f < 20) f = 20;
             if (f > 140) f = 140;
             if (M_camSetFov) { void* a[1] = { &f }; il2_call(M_camSetFov, cam, a); }
